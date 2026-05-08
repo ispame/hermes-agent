@@ -52,3 +52,12 @@ def test_feishu_extra_includes_qrcode_for_qr_login():
 
     feishu_extra = optional_dependencies["feishu"]
     assert any(dep.startswith("qrcode") for dep in feishu_extra)
+
+
+def test_bosonrelay_extra_includes_gateway_dependencies():
+    """BosonRelay uses aiohttp for WebSocket transport and qrcode for setup."""
+    optional_dependencies = _load_optional_dependencies()
+
+    bosonrelay_extra = optional_dependencies["bosonrelay"]
+    assert any(dep.startswith("aiohttp") for dep in bosonrelay_extra)
+    assert any(dep.startswith("qrcode") for dep in bosonrelay_extra)

@@ -390,6 +390,11 @@ PLATFORM_HINTS = {
         "your response. Images are sent as native photos, and other files arrive as downloadable "
         "documents."
     ),
+    "bosonrelay": (
+        "You are chatting through the BosonRelay iPhone app bridge. Treat it like a direct "
+        "mobile text conversation. Keep responses readable on a phone. BosonRelay currently "
+        "supports text only, so do not attempt to send MEDIA: attachments, voice, images, or files."
+    ),
 }
 
 # ---------------------------------------------------------------------------

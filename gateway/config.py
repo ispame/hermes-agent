@@ -62,6 +62,7 @@ class Platform(Enum):
     API_SERVER = "api_server"
     WEBHOOK = "webhook"
     FEISHU = "feishu"
+    BOSONRELAY = "bosonrelay"
     WECOM = "wecom"
     WECOM_CALLBACK = "wecom_callback"
     WEIXIN = "weixin"
@@ -299,6 +300,9 @@ class GatewayConfig:
                 connected.append(platform)
             # Feishu uses extra dict for app credentials
             elif platform == Platform.FEISHU and config.extra.get("app_id"):
+                connected.append(platform)
+            # BosonRelay uses a public router URL; token is optional and may be generated at runtime
+            elif platform == Platform.BOSONRELAY:
                 connected.append(platform)
             # WeCom bot mode uses extra dict for bot credentials
             elif platform == Platform.WECOM and config.extra.get("bot_id"):
@@ -783,6 +787,7 @@ def _validate_gateway_config(config: "GatewayConfig") -> None:
         Platform.MATTERMOST: "MATTERMOST_TOKEN",
         Platform.MATRIX: "MATRIX_ACCESS_TOKEN",
         Platform.WEIXIN: "WEIXIN_TOKEN",
+        Platform.BOSONRELAY: "BOSONRELAY_TOKEN",
     }
     for platform, pconfig in config.platforms.items():
         if not pconfig.enabled:
@@ -1106,6 +1111,36 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
                 platform=Platform.FEISHU,
                 chat_id=feishu_home,
                 name=os.getenv("FEISHU_HOME_CHANNEL_NAME", "Home"),
+            )
+
+    # BosonRelay
+    bosonrelay_enabled = _coerce_bool(os.getenv("BOSONRELAY_ENABLED"), False)
+    bosonrelay_gateway_url = os.getenv("BOSONRELAY_GATEWAY_URL", "").strip()
+    bosonrelay_token = os.getenv("BOSONRELAY_TOKEN", "").strip()
+    bosonrelay_resume_id = os.getenv("BOSONRELAY_RESUME_ID", "").strip()
+    if bosonrelay_enabled or bosonrelay_gateway_url or bosonrelay_token or bosonrelay_resume_id:
+        if Platform.BOSONRELAY not in config.platforms:
+            config.platforms[Platform.BOSONRELAY] = PlatformConfig()
+        config.platforms[Platform.BOSONRELAY].enabled = True
+        if bosonrelay_token:
+            config.platforms[Platform.BOSONRELAY].token = bosonrelay_token
+            config.platforms[Platform.BOSONRELAY].extra["token"] = bosonrelay_token
+        if bosonrelay_resume_id:
+            config.platforms[Platform.BOSONRELAY].extra["resume_id"] = bosonrelay_resume_id
+        config.platforms[Platform.BOSONRELAY].extra.update({
+            "gateway_url": bosonrelay_gateway_url or "wss://boson-tech.top/ws",
+            "label": os.getenv("BOSONRELAY_LABEL", "Hermes BosonRelay"),
+            "auto_approve_pairs": _coerce_bool(
+                os.getenv("BOSONRELAY_AUTO_APPROVE_PAIRS"),
+                True,
+            ),
+        })
+        bosonrelay_home = os.getenv("BOSONRELAY_HOME_CHANNEL")
+        if bosonrelay_home:
+            config.platforms[Platform.BOSONRELAY].home_channel = HomeChannel(
+                platform=Platform.BOSONRELAY,
+                chat_id=bosonrelay_home,
+                name=os.getenv("BOSONRELAY_HOME_CHANNEL_NAME", "Home"),
             )
 
     # WeCom (Enterprise WeChat)

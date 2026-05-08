@@ -1,0 +1,848 @@
+"""BosonRelay gateway platform adapter.
+
+BosonRelay connects Hermes to the public Boson Router WebSocket used by the
+OpenClaw Remote iPhone app. V1 supports text DMs only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import secrets
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Optional
+from urllib.parse import urlencode, urlsplit, urlunsplit
+
+try:
+    import aiohttp
+except ImportError:  # pragma: no cover - exercised by requirement checks
+    aiohttp = None  # type: ignore[assignment]
+
+try:
+    import qrcode
+except ImportError:  # pragma: no cover - optional QR rendering
+    qrcode = None  # type: ignore[assignment]
+
+from gateway.config import Platform, PlatformConfig
+from gateway.session import build_session_key
+from gateway.platforms.base import (
+    BasePlatformAdapter,
+    MessageEvent,
+    MessageType,
+    SendResult,
+    proxy_kwargs_for_aiohttp,
+    resolve_proxy_url,
+)
+from hermes_constants import get_hermes_home
+from utils import is_truthy_value
+
+logger = logging.getLogger(__name__)
+
+
+BOSONRELAY_AVAILABLE = aiohttp is not None
+DEFAULT_GATEWAY_URL = "wss://boson-tech.top/ws"
+DEFAULT_LABEL = "Hermes BosonRelay"
+DEFAULT_HEARTBEAT_INTERVAL = 30.0
+DEFAULT_RECONNECT_INTERVAL = 5.0
+DEFAULT_HISTORY_LIMIT = 30
+MAX_HISTORY_LIMIT = 100
+STATE_FILE_NAME = "bosonrelay_state.json"
+UNSUPPORTED_MEDIA_TEXT = (
+    "BosonRelay for Hermes currently supports text messages only. "
+    "Audio, images, files, and other media are not supported yet."
+)
+
+
+def check_bosonrelay_requirements() -> bool:
+    """Return True when the adapter's runtime dependencies are available."""
+    return BOSONRELAY_AVAILABLE
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+        return default
+    return is_truthy_value(value, default=default)
+
+
+def _coerce_float(value: Any, default: float) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
+def _state_path() -> Any:
+    return get_hermes_home() / STATE_FILE_NAME
+
+
+def _load_state() -> dict[str, Any]:
+    try:
+        path = _state_path()
+        if not path.exists():
+            return {}
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        logger.debug("[BosonRelay] Failed to read state file", exc_info=True)
+        return {}
+
+
+def _save_state(state: dict[str, Any]) -> None:
+    try:
+        path = _state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        logger.debug("[BosonRelay] Failed to write state file", exc_info=True)
+
+
+def _resolve_resume_id(configured_resume_id: Any) -> str:
+    configured = str(configured_resume_id or "").strip()
+    if configured:
+        return configured
+    state = _load_state()
+    persisted = str(state.get("resume_id") or "").strip()
+    if persisted:
+        return persisted
+    generated = f"hermes:bosonrelay:{secrets.token_hex(8)}"
+    state["resume_id"] = generated
+    _save_state(state)
+    return generated
+
+
+def _persist_resume_id(resume_id: str) -> None:
+    resume_id = resume_id.strip()
+    if not resume_id:
+        return
+    state = _load_state()
+    if state.get("resume_id") == resume_id:
+        return
+    state["resume_id"] = resume_id
+    _save_state(state)
+
+
+def _normalize_gateway_url(value: str) -> str:
+    raw = (value or DEFAULT_GATEWAY_URL).strip()
+    if not raw:
+        raw = DEFAULT_GATEWAY_URL
+    if "://" not in raw:
+        raw = f"wss://{raw}"
+
+    parts = urlsplit(raw)
+    scheme = parts.scheme
+    if scheme == "http":
+        scheme = "ws"
+    elif scheme == "https":
+        scheme = "wss"
+
+    path = parts.path or ""
+    if path in ("", "/"):
+        path = "/ws"
+
+    return urlunsplit((scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_timestamp(value: Any) -> float:
+    if not value:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return 0.0
+    try:
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return 0.0
+
+
+@dataclass(frozen=True)
+class BosonRelaySettings:
+    gateway_url: str
+    label: str
+    token: str
+    resume_id: str
+    auto_approve_pairs: bool
+    heartbeat_interval: float
+    reconnect_interval: float
+
+    @classmethod
+    def from_config(cls, config: PlatformConfig) -> "BosonRelaySettings":
+        extra = config.extra if isinstance(config.extra, dict) else {}
+        token = (
+            str(extra.get("token") or "").strip()
+            or str(config.token or "").strip()
+            or os.getenv("BOSONRELAY_TOKEN", "").strip()
+        )
+        if not token:
+            token = secrets.token_hex(16)
+
+        auto_approve = _coerce_bool(
+            extra.get(
+                "auto_approve_pairs",
+                os.getenv("BOSONRELAY_AUTO_APPROVE_PAIRS"),
+            ),
+            True,
+        )
+
+        return cls(
+            gateway_url=_normalize_gateway_url(
+                str(
+                    extra.get("gateway_url")
+                    or os.getenv("BOSONRELAY_GATEWAY_URL")
+                    or DEFAULT_GATEWAY_URL
+                )
+            ),
+            label=str(
+                extra.get("label")
+                or os.getenv("BOSONRELAY_LABEL")
+                or DEFAULT_LABEL
+            ).strip() or DEFAULT_LABEL,
+            token=token,
+            resume_id=_resolve_resume_id(
+                extra.get("resume_id")
+                or os.getenv("BOSONRELAY_RESUME_ID")
+            ),
+            auto_approve_pairs=auto_approve,
+            heartbeat_interval=_coerce_float(
+                extra.get("heartbeat_interval")
+                or os.getenv("BOSONRELAY_HEARTBEAT_INTERVAL"),
+                DEFAULT_HEARTBEAT_INTERVAL,
+            ),
+            reconnect_interval=_coerce_float(
+                extra.get("reconnect_interval")
+                or os.getenv("BOSONRELAY_RECONNECT_INTERVAL"),
+                DEFAULT_RECONNECT_INTERVAL,
+            ),
+        )
+
+
+class BosonRelayAdapter(BasePlatformAdapter):
+    """Hermes adapter for the Boson Router WebSocket protocol."""
+
+    MAX_MESSAGE_LENGTH = 8000
+    SUPPORTS_MESSAGE_EDITING = False
+
+    def __init__(self, config: PlatformConfig):
+        super().__init__(config, Platform.BOSONRELAY)
+        self.settings = BosonRelaySettings.from_config(config)
+        self._session: Any = None
+        self._ws: Any = None
+        self._reader_task: Optional[asyncio.Task] = None
+        self._heartbeat_task: Optional[asyncio.Task] = None
+        self._reconnect_task: Optional[asyncio.Task] = None
+        self._registered_event: Optional[asyncio.Event] = None
+        self._registration_error: Optional[str] = None
+        self._backend_id: Optional[str] = None
+        self._token = self.settings.token
+        self._resume_id = self.settings.resume_id
+        self._paired_devices: dict[str, str] = {}
+        self._qr_printed_backend_id: Optional[str] = None
+        self._closing = False
+        self._want_connection = False
+        self._ever_connected = False
+        self._send_lock = asyncio.Lock()
+
+    @property
+    def backend_id(self) -> Optional[str]:
+        return self._backend_id
+
+    @property
+    def pairing_uri(self) -> Optional[str]:
+        if not self._backend_id:
+            return None
+        return self._build_pairing_uri()
+
+    async def connect(self) -> bool:
+        if aiohttp is None:
+            self._set_fatal_error(
+                "missing_dependency",
+                "BosonRelay requires aiohttp. Install Hermes with messaging dependencies.",
+                retryable=False,
+            )
+            return False
+
+        if not self._acquire_platform_lock(
+            "bosonrelay-gateway-url",
+            self.settings.gateway_url,
+            "BosonRelay gateway connection",
+        ):
+            return False
+
+        self._closing = False
+        self._want_connection = True
+        opened = await self._open_connection()
+        if not opened:
+            self._release_platform_lock()
+        return opened
+
+    async def disconnect(self) -> None:
+        self._closing = True
+        self._want_connection = False
+
+        tasks = [
+            task for task in (
+                self._reconnect_task,
+                self._heartbeat_task,
+                self._reader_task,
+            )
+            if task is not None and not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        await self._close_socket()
+        self._release_platform_lock()
+        self._mark_disconnected()
+
+    async def send(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        del reply_to
+        if not self._backend_id:
+            return SendResult(
+                success=False,
+                error="BosonRelay is not registered with the router yet",
+                retryable=True,
+            )
+        if not self._is_ws_open():
+            return SendResult(
+                success=False,
+                error="BosonRelay WebSocket is not connected",
+                retryable=True,
+            )
+
+        target = str(chat_id)
+        if metadata and metadata.get("device_id"):
+            target = str(metadata["device_id"])
+
+        client_message_id = f"hermes-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+        frame = {
+            "type": "message",
+            "from": self._backend_id,
+            "to": target,
+            "device_id": target,
+            "content": content,
+            "content_type": "text",
+            "timestamp": _utc_timestamp(),
+            "client_message_id": client_message_id,
+        }
+
+        try:
+            await self._send_json(frame)
+        except Exception as exc:
+            return SendResult(success=False, error=str(exc), retryable=True)
+
+        return SendResult(success=True, message_id=client_message_id, raw_response=frame)
+
+    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
+        return {
+            "id": chat_id,
+            "name": self._paired_devices.get(str(chat_id), str(chat_id)),
+            "type": "dm",
+        }
+
+    async def send_typing(self, chat_id: str, is_typing: bool = True) -> None:
+        del chat_id, is_typing
+        return None
+
+    async def _open_connection(self) -> bool:
+        if aiohttp is None:
+            return False
+
+        await self._close_socket()
+        self._registered_event = asyncio.Event()
+        self._registration_error = None
+
+        proxy_url = resolve_proxy_url("BOSONRELAY_PROXY")
+        session_kwargs, request_kwargs = proxy_kwargs_for_aiohttp(proxy_url)
+        session_kwargs.setdefault("timeout", aiohttp.ClientTimeout(total=30))
+
+        try:
+            self._session = aiohttp.ClientSession(**session_kwargs)
+            self._ws = await self._session.ws_connect(
+                self.settings.gateway_url,
+                **request_kwargs,
+            )
+            await self._send_json(self._register_frame())
+            self._reader_task = asyncio.create_task(self._reader_loop())
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+            await asyncio.wait_for(self._registered_event.wait(), timeout=10)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._close_socket()
+            self._set_fatal_error(
+                "connect_failed",
+                f"Failed to connect to BosonRelay router: {exc}",
+                retryable=True,
+            )
+            return False
+
+        if self._registration_error:
+            await self._close_socket()
+            self._set_fatal_error(
+                "register_failed",
+                self._registration_error,
+                retryable=True,
+            )
+            return False
+        if not self._backend_id:
+            await self._close_socket()
+            self._set_fatal_error(
+                "register_failed",
+                "BosonRelay router did not assign a backend id",
+                retryable=True,
+            )
+            return False
+
+        self._mark_connected()
+        self._ever_connected = True
+        return True
+
+    def _register_frame(self) -> dict[str, Any]:
+        frame: dict[str, Any] = {
+            "type": "register",
+            "client_type": "backend",
+            "label": self.settings.label,
+            "token": self._token,
+        }
+        if self._resume_id:
+            frame["resume_id"] = self._resume_id
+        return frame
+
+    async def _reader_loop(self) -> None:
+        try:
+            async for msg in self._ws:
+                if aiohttp is not None and msg.type == aiohttp.WSMsgType.TEXT:
+                    await self._handle_raw_message(msg.data)
+                elif aiohttp is not None and msg.type == aiohttp.WSMsgType.ERROR:
+                    logger.warning("[BosonRelay] WebSocket error: %s", self._ws.exception())
+                    break
+                elif aiohttp is not None and msg.type in (
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                ):
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[BosonRelay] Reader failed: %s", exc)
+        finally:
+            if not self._closing and self._want_connection and self._ever_connected:
+                self._mark_disconnected()
+                await self._close_socket(close_reader=False)
+                self._schedule_reconnect()
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            while not self._closing and self._want_connection:
+                await asyncio.sleep(self.settings.heartbeat_interval)
+                if self._is_ws_open():
+                    await self._send_json({"type": "ping", "timestamp": _utc_timestamp()})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("[BosonRelay] Heartbeat stopped: %s", exc)
+
+    def _schedule_reconnect(self) -> None:
+        if self._reconnect_task and not self._reconnect_task.done():
+            return
+        self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+
+    async def _reconnect_loop(self) -> None:
+        while not self._closing and self._want_connection:
+            await asyncio.sleep(self.settings.reconnect_interval)
+            logger.info("[BosonRelay] Reconnecting to %s", self.settings.gateway_url)
+            opened = await self._open_connection()
+            if opened:
+                logger.info("[BosonRelay] Reconnected as backend %s", self._backend_id)
+                return
+
+    async def _close_socket(self, close_reader: bool = True) -> None:
+        current = asyncio.current_task()
+
+        if self._heartbeat_task and self._heartbeat_task is not current and not self._heartbeat_task.done():
+            self._heartbeat_task.cancel()
+            await asyncio.gather(self._heartbeat_task, return_exceptions=True)
+        self._heartbeat_task = None
+
+        if close_reader and self._reader_task and self._reader_task is not current and not self._reader_task.done():
+            self._reader_task.cancel()
+            await asyncio.gather(self._reader_task, return_exceptions=True)
+        if close_reader:
+            self._reader_task = None
+
+        ws = self._ws
+        self._ws = None
+        if ws is not None and not getattr(ws, "closed", True):
+            try:
+                await ws.close()
+            except Exception:
+                pass
+
+        session = self._session
+        self._session = None
+        if session is not None and not getattr(session, "closed", True):
+            try:
+                await session.close()
+            except Exception:
+                pass
+
+    async def _handle_raw_message(self, payload: Any) -> None:
+        try:
+            frame = json.loads(payload)
+        except (TypeError, json.JSONDecodeError):
+            logger.warning("[BosonRelay] Ignoring invalid JSON frame")
+            return
+        if not isinstance(frame, dict):
+            logger.warning("[BosonRelay] Ignoring non-object frame")
+            return
+        await self._handle_frame(frame)
+
+    async def _handle_frame(self, frame: dict[str, Any]) -> None:
+        frame_type = str(frame.get("type") or "")
+
+        if frame_type == "registered":
+            await self._handle_registered(frame)
+        elif frame_type == "pair_request":
+            await self._handle_pair_request(frame)
+        elif frame_type == "device_connected":
+            self._handle_device_connected(frame)
+        elif frame_type == "device_disconnected":
+            self._handle_device_disconnected(frame)
+        elif frame_type == "message":
+            await self._handle_message_frame(frame)
+        elif frame_type == "history_request":
+            await self._handle_history_request(frame)
+        elif frame_type == "ping":
+            await self._send_json({"type": "pong", "timestamp": _utc_timestamp()})
+        elif frame_type == "pong":
+            logger.debug("[BosonRelay] Received pong")
+        elif frame_type == "ack":
+            logger.debug("[BosonRelay] Received ack for seq=%s", frame.get("seq"))
+        elif frame_type == "delivery_failed":
+            logger.warning(
+                "[BosonRelay] Delivery failed for seq=%s reason=%s",
+                frame.get("seq"),
+                frame.get("reason"),
+            )
+        elif frame_type in ("unpair", "unpaired"):
+            target_id = str(frame.get("target_id") or "")
+            if target_id:
+                self._paired_devices.pop(target_id, None)
+                logger.info("[BosonRelay] Device unpaired: %s", target_id)
+        elif frame_type == "pairs_list":
+            self._handle_pairs_list(frame)
+        elif frame_type == "error":
+            logger.warning(
+                "[BosonRelay] Router error %s: %s",
+                frame.get("code") or "unknown",
+                frame.get("message") or frame,
+            )
+        else:
+            logger.debug("[BosonRelay] Ignoring frame type %s", frame_type)
+
+    async def _handle_registered(self, frame: dict[str, Any]) -> None:
+        if frame.get("success") is False:
+            self._registration_error = str(frame.get("error") or "registration rejected")
+        else:
+            self._backend_id = str(frame.get("client_id") or frame.get("backend_id") or "")
+            token = str(frame.get("token") or "").strip()
+            if token:
+                self._token = token
+            resume_id = str(frame.get("resume_id") or "").strip()
+            if resume_id:
+                self._resume_id = resume_id
+                _persist_resume_id(resume_id)
+            if self._backend_id:
+                logger.info("[BosonRelay] Registered as backend %s", self._backend_id)
+                self._display_pairing_qr()
+        if self._registered_event:
+            self._registered_event.set()
+        if self._backend_id and not self._registration_error:
+            try:
+                await self._send_json({"type": "list_pairs"})
+            except Exception as exc:
+                logger.debug("[BosonRelay] Failed to request pair list: %s", exc)
+
+    async def _handle_pair_request(self, frame: dict[str, Any]) -> None:
+        app_id = str(
+            frame.get("from_app_id")
+            or frame.get("app_id")
+            or frame.get("target_app_id")
+            or ""
+        )
+        app_label = str(
+            frame.get("from_app_label")
+            or frame.get("label")
+            or app_id
+            or "Boson device"
+        )
+        if not app_id:
+            logger.warning("[BosonRelay] Pair request missing app id")
+            return
+
+        self._paired_devices[app_id] = app_label
+        approve = bool(self.settings.auto_approve_pairs)
+        logger.info(
+            "[BosonRelay] %s Router pair request from %s (%s)",
+            "Approving" if approve else "Rejecting",
+            app_label,
+            app_id,
+        )
+        await self._send_json({
+            "type": "pair_response",
+            "target_app_id": app_id,
+            "approve": approve,
+            "backend_id": self._backend_id or "",
+        })
+
+    def _handle_device_connected(self, frame: dict[str, Any]) -> None:
+        device_id = str(frame.get("device_id") or frame.get("app_id") or "")
+        if not device_id:
+            return
+        label = str(frame.get("label") or frame.get("app_label") or device_id)
+        self._paired_devices[device_id] = label
+        logger.info("[BosonRelay] Device connected: %s (%s)", label, device_id)
+
+    def _handle_device_disconnected(self, frame: dict[str, Any]) -> None:
+        device_id = str(frame.get("device_id") or frame.get("app_id") or "")
+        if device_id:
+            logger.info("[BosonRelay] Device disconnected: %s", device_id)
+
+    async def _handle_message_frame(self, frame: dict[str, Any]) -> None:
+        seq = frame.get("seq")
+        if seq is not None:
+            await self._send_json({"type": "ack", "seq": seq})
+
+        device_id = str(frame.get("device_id") or frame.get("from") or "")
+        if not device_id:
+            logger.warning("[BosonRelay] Message frame missing device id")
+            return
+
+        content_type = str(frame.get("content_type") or "text").lower()
+        if content_type != "text" or frame.get("audio") or frame.get("media"):
+            await self.send(device_id, UNSUPPORTED_MEDIA_TEXT)
+            return
+
+        content = str(frame.get("content") or "")
+        if not content.strip():
+            return
+
+        label = self._paired_devices.get(device_id, device_id)
+        source = self.build_source(
+            chat_id=device_id,
+            chat_name=label,
+            chat_type="dm",
+            user_id=device_id,
+            user_name=label,
+        )
+        message_type = MessageType.COMMAND if content.startswith("/") else MessageType.TEXT
+        message_id = str(
+            frame.get("client_message_id")
+            or frame.get("message_id")
+            or frame.get("seq")
+            or frame.get("timestamp")
+            or ""
+        ) or None
+
+        event = MessageEvent(
+            text=content,
+            message_type=message_type,
+            source=source,
+            raw_message=frame,
+            message_id=message_id,
+            timestamp=datetime.now(),
+        )
+        await self.handle_message(event)
+
+    async def _handle_history_request(self, frame: dict[str, Any]) -> None:
+        app_id = str(frame.get("app_id") or frame.get("device_id") or frame.get("from") or "")
+        session_key = str(frame.get("session_key") or "")
+        if not app_id:
+            logger.warning("[BosonRelay] History request missing app id")
+            return
+
+        messages: list[dict[str, str]] = []
+        has_more = False
+        error: Optional[str] = None
+
+        try:
+            messages, has_more = self._load_history_for_device(app_id, frame)
+        except Exception as exc:
+            logger.warning("[BosonRelay] Failed to load history for %s: %s", app_id, exc)
+            error = str(exc)
+
+        await self._send_json({
+            "type": "history_response",
+            "app_id": app_id,
+            "backend_id": self._backend_id or "",
+            "session_key": session_key,
+            "messages": messages,
+            "has_more": has_more,
+            "error": error,
+        })
+
+    def _load_history_for_device(
+        self,
+        app_id: str,
+        frame: dict[str, Any],
+    ) -> tuple[list[dict[str, str]], bool]:
+        session_store = getattr(self, "_session_store", None)
+        if session_store is None:
+            return [], False
+
+        source = self.build_source(
+            chat_id=app_id,
+            chat_name=self._paired_devices.get(app_id, app_id),
+            chat_type="dm",
+            user_id=app_id,
+            user_name=self._paired_devices.get(app_id, app_id),
+        )
+        session_key = build_session_key(
+            source,
+            group_sessions_per_user=bool(
+                getattr(self.config, "extra", {}).get("group_sessions_per_user", True)
+            ),
+            thread_sessions_per_user=bool(
+                getattr(self.config, "extra", {}).get("thread_sessions_per_user", False)
+            ),
+        )
+
+        ensure_loaded = getattr(session_store, "_ensure_loaded", None)
+        if ensure_loaded:
+            ensure_loaded()
+        entry = getattr(session_store, "_entries", {}).get(session_key)
+        if entry is None:
+            return [], False
+
+        transcript = session_store.load_transcript(entry.session_id)
+        history = self._transcript_to_history_items(transcript)
+        before_ts = _parse_timestamp(frame.get("before_timestamp"))
+        if before_ts:
+            history = [
+                item for item in history
+                if _parse_timestamp(item.get("timestamp")) < before_ts
+            ]
+
+        limit = DEFAULT_HISTORY_LIMIT
+        try:
+            limit = int(frame.get("limit") or DEFAULT_HISTORY_LIMIT)
+        except (TypeError, ValueError):
+            limit = DEFAULT_HISTORY_LIMIT
+        limit = max(1, min(limit, MAX_HISTORY_LIMIT))
+
+        has_more = len(history) > limit
+        return history[-limit:], has_more
+
+    def _transcript_to_history_items(self, transcript: list[dict[str, Any]]) -> list[dict[str, str]]:
+        items: list[dict[str, str]] = []
+        for msg in transcript:
+            role = str(msg.get("role") or "").lower()
+            if role not in ("user", "assistant"):
+                continue
+            content = msg.get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    str(part.get("text") if isinstance(part, dict) else part)
+                    for part in content
+                    if part
+                )
+            if content is None:
+                continue
+            text = str(content)
+            if not text:
+                continue
+            timestamp = str(
+                msg.get("timestamp")
+                or msg.get("created_at")
+                or msg.get("time")
+                or _utc_timestamp()
+            )
+            items.append({
+                "role": role,
+                "content": text,
+                "timestamp": timestamp,
+            })
+        items.sort(key=lambda item: _parse_timestamp(item.get("timestamp")))
+        return items
+
+    def _handle_pairs_list(self, frame: dict[str, Any]) -> None:
+        pairs = frame.get("pairs") or []
+        if not isinstance(pairs, list):
+            return
+        for pair in pairs:
+            if not isinstance(pair, dict):
+                continue
+            app_id = str(pair.get("app_id") or "")
+            if not app_id:
+                continue
+            self._paired_devices[app_id] = str(pair.get("app_label") or app_id)
+        logger.info("[BosonRelay] Loaded %d paired device(s)", len(self._paired_devices))
+
+    async def _send_json(self, frame: dict[str, Any]) -> None:
+        ws = self._ws
+        if ws is None or getattr(ws, "closed", False):
+            raise RuntimeError("BosonRelay WebSocket is not connected")
+        payload = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+        async with self._send_lock:
+            await ws.send_str(payload)
+
+    def _is_ws_open(self) -> bool:
+        return self._ws is not None and not getattr(self._ws, "closed", False)
+
+    def _build_pairing_uri(self) -> str:
+        return "openclaw://connect?" + urlencode({
+            "gateway": self.settings.gateway_url,
+            "agentId": self._backend_id or "",
+            "token": self._token,
+            "platform": "hermes",
+            "label": self.settings.label,
+        })
+
+    def _display_pairing_qr(self) -> None:
+        if not self._backend_id or self._qr_printed_backend_id == self._backend_id:
+            return
+        self._qr_printed_backend_id = self._backend_id
+        uri = self._build_pairing_uri()
+        print()
+        print("BosonRelay pairing URI:")
+        print(uri)
+        print()
+        if qrcode is not None:
+            try:
+                qr = qrcode.QRCode(border=1)
+                qr.add_data(uri)
+                qr.make(fit=True)
+                qr.print_ascii(invert=True)
+                print()
+            except Exception:
+                logger.debug("[BosonRelay] Failed to render terminal QR", exc_info=True)
+        logger.info("[BosonRelay] Pairing URI ready for backend %s", self._backend_id)

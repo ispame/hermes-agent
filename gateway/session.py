@@ -178,6 +178,7 @@ _PII_SAFE_PLATFORMS = frozenset({
     Platform.SIGNAL,
     Platform.TELEGRAM,
     Platform.BLUEBUBBLES,
+    Platform.BOSONRELAY,
 })
 """Platforms where user IDs can be safely redacted (no in-message mention system
 that requires raw IDs).  Discord is excluded because mentions use ``<@user_id>``

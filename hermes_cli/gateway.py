@@ -2264,6 +2264,19 @@ _PLATFORMS = [
         ],
     },
     {
+        "key": "bosonrelay",
+        "label": "BosonRelay",
+        "emoji": "📲",
+        "token_var": "BOSONRELAY_GATEWAY_URL",
+        "setup_instructions": [
+            "1. Hermes connects to the Boson Router WebSocket as a backend",
+            "2. Start the gateway and scan the printed QR code with the iPhone app",
+            "3. The Router pair request is auto-approved by default",
+            "4. Hermes still authorizes devices via BOSONRELAY_ALLOWED_USERS, BOSONRELAY_ALLOW_ALL_USERS, or DM pairing",
+        ],
+        "vars": [],
+    },
+    {
         "key": "wecom",
         "label": "WeCom (Enterprise WeChat)",
         "emoji": "💬",
@@ -2426,6 +2439,11 @@ def _platform_status(platform: dict) -> str:
         if val or token:
             return "partially configured"
         return "not configured"
+    if platform.get("key") == "bosonrelay":
+        enabled = get_env_value("BOSONRELAY_ENABLED")
+        if val or (enabled and enabled.lower() in ("true", "1", "yes")):
+            return "configured"
+        return "not configured"
     if val:
         return "configured"
     return "not configured"
@@ -2562,6 +2580,76 @@ def _setup_standard_platform(platform: dict):
 
     print()
     print_success(f"{emoji} {label} configured!")
+
+
+def _setup_bosonrelay():
+    """Interactive setup for BosonRelay."""
+    default_gateway = "wss://boson-tech.top/ws"
+    print()
+    print(color("  ─── 📲 BosonRelay Setup ───", Colors.CYAN))
+    print()
+    print_info("  Hermes will connect to the Boson Router as a backend.")
+    print_info("  After starting the gateway, scan the printed QR code with the iPhone app.")
+
+    existing_gateway = get_env_value("BOSONRELAY_GATEWAY_URL")
+    if existing_gateway:
+        print()
+        print_success("BosonRelay is already configured.")
+        if not prompt_yes_no("  Reconfigure BosonRelay?", False):
+            return
+
+    print()
+    gateway_url = prompt(
+        f"  Gateway WebSocket URL (default: {default_gateway})",
+        password=False,
+    ).strip()
+    save_env_value("BOSONRELAY_GATEWAY_URL", gateway_url or default_gateway)
+    save_env_value("BOSONRELAY_AUTO_APPROVE_PAIRS", "true")
+    print_success("  Saved BOSONRELAY_GATEWAY_URL")
+
+    print()
+    label = prompt("  Backend label (default: Hermes BosonRelay)", password=False).strip()
+    if label:
+        save_env_value("BOSONRELAY_LABEL", label)
+        print_success("  Saved BOSONRELAY_LABEL")
+
+    print()
+    token = prompt("  Optional Router token (leave empty to generate at runtime)", password=True).strip()
+    if token:
+        save_env_value("BOSONRELAY_TOKEN", token)
+        print_success("  Saved BOSONRELAY_TOKEN")
+
+    print()
+    print_info("  The gateway DENIES all devices by default for security.")
+    print_info("  Enter device IDs to allow, or leave empty to use open access or DM pairing.")
+    allowed = prompt("  Allowed device IDs (comma-separated, or empty)", password=False).strip()
+    if allowed:
+        save_env_value("BOSONRELAY_ALLOWED_USERS", allowed.replace(" ", ""))
+        print_success("  Saved BOSONRELAY_ALLOWED_USERS")
+    else:
+        access_choices = [
+            "Enable open access (any paired app device can use Hermes)",
+            "Use DM pairing (unknown devices receive a Hermes pairing code)",
+            "Skip for now (devices will be denied until configured)",
+        ]
+        access_idx = prompt_choice("  How should unauthorized devices be handled?", access_choices, 1)
+        if access_idx == 0:
+            save_env_value("BOSONRELAY_ALLOW_ALL_USERS", "true")
+            print_warning("  BosonRelay open access enabled.")
+        elif access_idx == 1:
+            print_success("  DM pairing mode enabled.")
+            print_info("  Approve with: hermes pairing approve bosonrelay <code>")
+        else:
+            print_info("  Skipped — configure later with 'hermes gateway setup'")
+
+    print()
+    home = prompt("  Home device ID (optional, for cron/notification delivery)", password=False).strip()
+    if home:
+        save_env_value("BOSONRELAY_HOME_CHANNEL", home)
+        print_success("  Saved BOSONRELAY_HOME_CHANNEL")
+
+    print()
+    print_success("📲 BosonRelay configured!")
 
 
 def _setup_whatsapp():
@@ -3392,6 +3480,8 @@ def gateway_setup():
             _setup_dingtalk()
         elif platform["key"] == "feishu":
             _setup_feishu()
+        elif platform["key"] == "bosonrelay":
+            _setup_bosonrelay()
         elif platform["key"] == "qqbot":
             _setup_qqbot()
         else:
