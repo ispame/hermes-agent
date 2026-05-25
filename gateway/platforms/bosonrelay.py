@@ -27,6 +27,37 @@ try:
 except ImportError:  # pragma: no cover - optional QR rendering
     qrcode = None  # type: ignore[assignment]
 
+try:
+    from cron.jobs import (
+        create_job as _cron_create_job,
+        list_jobs as _cron_list_jobs,
+        pause_job as _cron_pause_job,
+        remove_job as _cron_remove_job,
+        resume_job as _cron_resume_job,
+        update_job as _cron_update_job,
+    )
+    _CRON_AVAILABLE = True
+except ImportError:  # pragma: no cover - exercised when cron module is absent
+    _CRON_AVAILABLE = False
+
+    def _cron_create_job(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("Cron module not available")
+
+    def _cron_list_jobs(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        raise RuntimeError("Cron module not available")
+
+    def _cron_pause_job(*_args: Any, **_kwargs: Any) -> Optional[dict[str, Any]]:
+        raise RuntimeError("Cron module not available")
+
+    def _cron_remove_job(*_args: Any, **_kwargs: Any) -> bool:
+        raise RuntimeError("Cron module not available")
+
+    def _cron_resume_job(*_args: Any, **_kwargs: Any) -> Optional[dict[str, Any]]:
+        raise RuntimeError("Cron module not available")
+
+    def _cron_update_job(*_args: Any, **_kwargs: Any) -> Optional[dict[str, Any]]:
+        raise RuntimeError("Cron module not available")
+
 from gateway.config import Platform, PlatformConfig
 from gateway.session import build_session_key
 from gateway.platforms.base import (
@@ -576,6 +607,16 @@ class BosonRelayAdapter(BasePlatformAdapter):
             await self._handle_message_frame(frame)
         elif frame_type == "history_request":
             await self._handle_history_request(frame)
+        elif frame_type == "task_list_request":
+            await self._handle_task_list_request(frame)
+        elif frame_type == "task_create_request":
+            await self._handle_task_create_request(frame)
+        elif frame_type == "task_update_request":
+            await self._handle_task_update_request(frame)
+        elif frame_type == "task_delete_request":
+            await self._handle_task_delete_request(frame)
+        elif frame_type == "approval_history_request":
+            await self._handle_approval_history_request(frame)
         elif frame_type == "ping":
             await self._send_json({"type": "pong", "timestamp": _utc_timestamp()})
         elif frame_type == "pong":
@@ -756,6 +797,237 @@ class BosonRelayAdapter(BasePlatformAdapter):
             "has_more": has_more,
             "error": error,
         })
+
+    async def _handle_task_list_request(self, frame: dict[str, Any]) -> None:
+        request_id = str(frame.get("request_id") or "")
+        account_id = self._extract_account_id(frame)
+        response = self._task_response_base("task_list_response", request_id, account_id)
+        try:
+            self._ensure_cron_available()
+            include_disabled = _coerce_bool(frame.get("include_disabled"), True)
+            jobs = _cron_list_jobs(include_disabled=include_disabled)
+            response.update({
+                "tasks": [self._map_cron_job_to_task(job) for job in jobs],
+                "error": None,
+            })
+        except Exception as exc:
+            response.update({"tasks": [], "error": str(exc)})
+        await self._send_json(response)
+
+    async def _handle_task_create_request(self, frame: dict[str, Any]) -> None:
+        request_id = str(frame.get("request_id") or "")
+        account_id = self._extract_account_id(frame)
+        title = str(frame.get("title") or "Hermes task").strip() or "Hermes task"
+        prompt = str(frame.get("prompt") or "").strip()
+        schedule = str(frame.get("schedule") or "").strip()
+        response = self._task_response_base("task_create_response", request_id, account_id)
+
+        if not schedule:
+            await self._dispatch_task_confirmation_message(account_id, title, prompt)
+            response.update({
+                "accepted": True,
+                "requires_agent_confirmation": True,
+                "message": "已发送给 Hermes Agent，请在对话中补充执行频率/时间。",
+                "error": None,
+            })
+            await self._send_json(response)
+            return
+
+        try:
+            self._ensure_cron_available()
+            job = _cron_create_job(
+                prompt=prompt,
+                schedule=schedule,
+                name=title,
+                deliver="origin" if account_id else "local",
+                origin=self._origin_for_account(account_id) if account_id else None,
+            )
+            if frame.get("enabled") is False:
+                job = _cron_pause_job(str(job.get("id") or job.get("job_id") or "")) or job
+            response.update({
+                "task": self._map_cron_job_to_task(job),
+                "accepted": True,
+                "error": None,
+            })
+        except Exception as exc:
+            response.update({"accepted": False, "error": str(exc)})
+        await self._send_json(response)
+
+    async def _handle_task_update_request(self, frame: dict[str, Any]) -> None:
+        request_id = str(frame.get("request_id") or "")
+        account_id = self._extract_account_id(frame)
+        task_id = str(frame.get("task_id") or "").strip()
+        response = self._task_response_base("task_update_response", request_id, account_id)
+
+        try:
+            self._ensure_cron_available()
+            if not task_id:
+                raise ValueError("task_id is required")
+
+            updates: dict[str, Any] = {}
+            if "title" in frame:
+                updates["name"] = str(frame.get("title") or "").strip()
+            if "prompt" in frame:
+                updates["prompt"] = str(frame.get("prompt") or "")
+            if "schedule" in frame:
+                updates["schedule"] = str(frame.get("schedule") or "").strip()
+
+            job: Optional[dict[str, Any]] = None
+            if updates:
+                job = _cron_update_job(task_id, updates)
+                if job is None:
+                    raise ValueError("Job not found")
+            if "enabled" in frame:
+                job = (
+                    _cron_resume_job(task_id)
+                    if bool(frame.get("enabled"))
+                    else _cron_pause_job(task_id)
+                )
+                if job is None:
+                    raise ValueError("Job not found")
+            if job is None:
+                job = _cron_update_job(task_id, {})
+                if job is None:
+                    raise ValueError("No valid fields to update")
+
+            response.update({
+                "task": self._map_cron_job_to_task(job),
+                "accepted": True,
+                "error": None,
+            })
+        except Exception as exc:
+            response.update({"accepted": False, "error": str(exc)})
+        await self._send_json(response)
+
+    async def _handle_task_delete_request(self, frame: dict[str, Any]) -> None:
+        request_id = str(frame.get("request_id") or "")
+        account_id = self._extract_account_id(frame)
+        task_id = str(frame.get("task_id") or "").strip()
+        response = self._task_response_base("task_delete_response", request_id, account_id)
+        response["task_id"] = task_id
+
+        try:
+            self._ensure_cron_available()
+            if not task_id:
+                raise ValueError("task_id is required")
+            deleted = bool(_cron_remove_job(task_id))
+            response.update({
+                "deleted": deleted,
+                "accepted": deleted,
+                "error": None if deleted else "Job not found",
+            })
+        except Exception as exc:
+            response.update({"deleted": False, "accepted": False, "error": str(exc)})
+        await self._send_json(response)
+
+    async def _handle_approval_history_request(self, frame: dict[str, Any]) -> None:
+        request_id = str(frame.get("request_id") or "")
+        account_id = self._extract_account_id(frame)
+        response = self._task_response_base("approval_history_response", request_id, account_id)
+        response.update({"approvals": [], "error": None})
+        await self._send_json(response)
+
+    def _ensure_cron_available(self) -> None:
+        if not _CRON_AVAILABLE:
+            raise RuntimeError("Cron module not available")
+
+    def _task_response_base(
+        self,
+        frame_type: str,
+        request_id: str,
+        account_id: str,
+    ) -> dict[str, Any]:
+        response = {
+            "type": frame_type,
+            "request_id": request_id,
+            "backend_id": self._backend_id or "",
+        }
+        if account_id:
+            response["account_id"] = account_id
+        return response
+
+    def _map_cron_job_to_task(self, job: dict[str, Any]) -> dict[str, Any]:
+        schedule = job.get("schedule")
+        schedule_value = self._schedule_value(schedule, job)
+        return {
+            "task_id": str(job.get("id") or job.get("job_id") or ""),
+            "backend_id": self._backend_id or "",
+            "title": str(job.get("name") or job.get("title") or "Untitled task"),
+            "prompt": str(job.get("prompt") or job.get("description") or ""),
+            "schedule": schedule_value,
+            "schedule_display": self._schedule_display(schedule, job, schedule_value),
+            "enabled": bool(job.get("enabled", job.get("state") != "paused")),
+            "state": str(job.get("state") or ("paused" if job.get("enabled") is False else "scheduled")),
+            "next_run_at": job.get("next_run_at"),
+            "last_run_at": job.get("last_run_at"),
+            "last_status": job.get("last_status"),
+            "last_error": job.get("last_error"),
+            "source": "hermes",
+            "updated_at": job.get("updated_at") or job.get("created_at"),
+        }
+
+    def _schedule_value(self, schedule: Any, job: dict[str, Any]) -> str:
+        if isinstance(schedule, str):
+            return schedule
+        if isinstance(schedule, dict):
+            return str(
+                schedule.get("expr")
+                or schedule.get("cron")
+                or schedule.get("display")
+                or ""
+            )
+        return str(job.get("schedule_display") or "")
+
+    def _schedule_display(self, schedule: Any, job: dict[str, Any], fallback: str) -> str:
+        if isinstance(schedule, dict) and schedule.get("display"):
+            return str(schedule.get("display"))
+        return str(job.get("schedule_display") or fallback)
+
+    async def _dispatch_task_confirmation_message(
+        self,
+        account_id: str,
+        title: str,
+        prompt: str,
+    ) -> None:
+        if not account_id:
+            return
+        content = "\n".join([
+            "请帮我创建一个定时任务，并确认执行频率/执行时间。",
+            f"任务标题：{title}",
+            f"任务目标：{prompt}",
+        ])
+        label = self._paired_accounts.get(account_id, account_id)
+        source = self.build_source(
+            chat_id=account_id,
+            chat_name=label,
+            chat_type="dm",
+            user_id=account_id,
+            user_name=label,
+        )
+        event = MessageEvent(
+            text=content,
+            message_type=MessageType.TEXT,
+            source=source,
+            raw_message={
+                "type": "task_create_request",
+                "account_id": account_id,
+                "title": title,
+                "prompt": prompt,
+            },
+            message_id=f"task-create-{int(time.time() * 1000)}",
+            timestamp=datetime.now(),
+        )
+        await self.handle_message(event)
+
+    def _origin_for_account(self, account_id: str) -> dict[str, Any]:
+        label = self._paired_accounts.get(account_id, account_id)
+        return {
+            "platform": "bosonrelay",
+            "chat_id": account_id,
+            "chat_name": label,
+            "user_id": account_id,
+            "user_name": label,
+        }
 
     def _load_history_for_device(
         self,

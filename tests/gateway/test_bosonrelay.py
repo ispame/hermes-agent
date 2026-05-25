@@ -224,6 +224,181 @@ async def test_history_request_returns_filtered_transcript_page():
     assert sent["error"] is None
 
 
+@pytest.mark.asyncio
+async def test_task_list_request_maps_cron_jobs_to_agent_tasks():
+    adapter = _make_adapter()
+    job = {
+        "id": "c560d21532b9",
+        "name": "美股早报（纳斯达克+标普+涨幅榜）",
+        "prompt": "summarize market",
+        "schedule": {"kind": "cron", "expr": "0 8 * * *", "display": "0 8 * * *"},
+        "schedule_display": "0 8 * * *",
+        "enabled": True,
+        "state": "scheduled",
+        "next_run_at": "2026-05-26T08:00:00+08:00",
+        "last_run_at": "2026-05-25T08:25:33.813127+08:00",
+        "last_status": "ok",
+        "last_error": None,
+        "created_at": "2026-05-09T08:43:50+08:00",
+    }
+
+    with patch("gateway.platforms.bosonrelay._CRON_AVAILABLE", True), patch(
+        "gateway.platforms.bosonrelay._cron_list_jobs",
+        return_value=[job],
+    ) as list_jobs:
+        await adapter._handle_frame({
+            "type": "task_list_request",
+            "request_id": "tasks-1",
+            "account_id": "acct_1",
+            "backend_id": "bk_test",
+            "include_disabled": True,
+        })
+
+    list_jobs.assert_called_once_with(include_disabled=True)
+    assert adapter._ws.sent[-1] == {
+        "type": "task_list_response",
+        "request_id": "tasks-1",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "tasks": [
+            {
+                "task_id": "c560d21532b9",
+                "backend_id": "bk_test",
+                "title": "美股早报（纳斯达克+标普+涨幅榜）",
+                "prompt": "summarize market",
+                "schedule": "0 8 * * *",
+                "schedule_display": "0 8 * * *",
+                "enabled": True,
+                "state": "scheduled",
+                "next_run_at": "2026-05-26T08:00:00+08:00",
+                "last_run_at": "2026-05-25T08:25:33.813127+08:00",
+                "last_status": "ok",
+                "last_error": None,
+                "source": "hermes",
+                "updated_at": "2026-05-09T08:43:50+08:00",
+            }
+        ],
+        "error": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_task_create_without_schedule_dispatches_confirmation_message():
+    adapter = _make_adapter()
+    adapter.handle_message = AsyncMock()
+
+    await adapter._handle_frame({
+        "type": "task_create_request",
+        "request_id": "create-1",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "title": "早报",
+        "prompt": "每天总结市场",
+    })
+
+    sent = adapter._ws.sent[-1]
+    assert sent["type"] == "task_create_response"
+    assert sent["request_id"] == "create-1"
+    assert sent["accepted"] is True
+    assert sent["requires_agent_confirmation"] is True
+    assert sent["error"] is None
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert "早报" in event.text
+    assert "执行频率" in event.text
+
+
+@pytest.mark.asyncio
+async def test_task_update_and_delete_call_cron_management_functions():
+    adapter = _make_adapter()
+    updated_job = {
+        "id": "8208a0430b2d",
+        "name": "杭州早安天气",
+        "prompt": "weather",
+        "schedule": {"kind": "cron", "expr": "55 7 * * *", "display": "55 7 * * *"},
+        "enabled": False,
+        "state": "paused",
+        "created_at": "2026-05-24T08:07:40+08:00",
+    }
+
+    with patch("gateway.platforms.bosonrelay._CRON_AVAILABLE", True), patch(
+        "gateway.platforms.bosonrelay._cron_update_job",
+        return_value=updated_job,
+    ) as update_job, patch(
+        "gateway.platforms.bosonrelay._cron_pause_job",
+        return_value=updated_job,
+    ) as pause_job:
+        await adapter._handle_frame({
+            "type": "task_update_request",
+            "request_id": "update-1",
+            "account_id": "acct_1",
+            "backend_id": "bk_test",
+            "task_id": "8208a0430b2d",
+            "title": "杭州早安天气",
+            "prompt": "weather",
+            "schedule": "55 7 * * *",
+            "enabled": False,
+        })
+
+    update_job.assert_called_once_with(
+        "8208a0430b2d",
+        {"name": "杭州早安天气", "prompt": "weather", "schedule": "55 7 * * *"},
+    )
+    pause_job.assert_called_once_with("8208a0430b2d")
+    update_response = adapter._ws.sent[-1]
+    assert update_response["type"] == "task_update_response"
+    assert update_response["task"]["task_id"] == "8208a0430b2d"
+    assert update_response["task"]["enabled"] is False
+    assert update_response["accepted"] is True
+    assert update_response["error"] is None
+
+    with patch("gateway.platforms.bosonrelay._CRON_AVAILABLE", True), patch(
+        "gateway.platforms.bosonrelay._cron_remove_job",
+        return_value=True,
+    ) as remove_job:
+        await adapter._handle_frame({
+            "type": "task_delete_request",
+            "request_id": "delete-1",
+            "account_id": "acct_1",
+            "backend_id": "bk_test",
+            "task_id": "8208a0430b2d",
+        })
+
+    remove_job.assert_called_once_with("8208a0430b2d")
+    assert adapter._ws.sent[-1] == {
+        "type": "task_delete_response",
+        "request_id": "delete-1",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "task_id": "8208a0430b2d",
+        "deleted": True,
+        "accepted": True,
+        "error": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_approval_history_request_returns_empty_supported_response():
+    adapter = _make_adapter()
+
+    await adapter._handle_frame({
+        "type": "approval_history_request",
+        "request_id": "approvals-1",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "limit": 20,
+    })
+
+    assert adapter._ws.sent[-1] == {
+        "type": "approval_history_response",
+        "request_id": "approvals-1",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "approvals": [],
+        "error": None,
+    }
+
+
 def test_register_frame_uses_router_v2_backend_register():
     adapter = _make_adapter({"backend_id": "bk_configured", "resume_id": "resume_1"})
     adapter._backend_id = "bk_configured"
