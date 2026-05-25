@@ -4041,8 +4041,9 @@ class GatewayRunner:
             except Exception as e:
                 logger.warning("[Gateway] Failed to auto-load skill(s) %s: %s", _skill_names, e)
 
-        # Load conversation history from transcript
-        history = self.session_store.load_transcript(session_entry.session_id)
+        # Load conversation history from transcript (merged with parent sessions on
+        # auto-reset so users get seamless history without manual /resume).
+        history = self.session_store.load_merged_transcript(session_entry)
         
         # -----------------------------------------------------------------
         # Session hygiene: auto-compress pathologically large transcripts

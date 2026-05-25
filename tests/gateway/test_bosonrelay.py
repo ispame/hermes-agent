@@ -10,6 +10,7 @@ from gateway.platforms.base import MessageType
 from gateway.platforms.bosonrelay import (
     BosonRelayAdapter,
     DEFAULT_GATEWAY_URL,
+    STATE_FILE_NAME,
     UNSUPPORTED_MEDIA_TEXT,
 )
 from gateway.session import SessionSource, build_session_key
@@ -49,9 +50,9 @@ async def test_registered_frame_stores_backend_id_and_prints_pairing_uri():
 
     with patch.object(adapter, "_display_pairing_qr") as display_qr:
         await adapter._handle_frame({
-            "type": "registered",
+            "type": "backend_registered",
             "success": True,
-            "client_id": "bk_123",
+            "backend_id": "bk_123",
             "token": "router_token",
         })
 
@@ -60,7 +61,8 @@ async def test_registered_frame_stores_backend_id_and_prints_pairing_uri():
     display_qr.assert_called_once()
     assert adapter._ws.sent[-1] == {"type": "list_pairs"}
     assert adapter.pairing_uri is not None
-    assert "agentId=bk_123" in adapter.pairing_uri
+    assert "backendId=bk_123" in adapter.pairing_uri
+    assert "agentId=" not in adapter.pairing_uri
     assert "token=router_token" in adapter.pairing_uri
     assert "platform=hermes" in adapter.pairing_uri
 
@@ -71,16 +73,18 @@ async def test_pair_request_auto_approves_router_pairing():
 
     await adapter._handle_frame({
         "type": "pair_request",
-        "from_app_id": "phone_1",
-        "from_app_label": "Chao iPhone",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "terminal_label": "Chao iPhone",
     })
 
-    assert adapter._paired_devices["phone_1"] == "Chao iPhone"
+    assert adapter._paired_accounts["acct_1"] == "Chao iPhone"
     assert adapter._ws.sent[-1] == {
         "type": "pair_response",
-        "target_app_id": "phone_1",
-        "approve": True,
+        "account_id": "acct_1",
         "backend_id": "bk_test",
+        "approved": True,
+        "backend_label": "Test Relay",
     }
 
 
@@ -91,23 +95,23 @@ async def test_text_message_dispatches_dm_event_and_acks_seq():
 
     await adapter._handle_frame({
         "type": "message",
-        "from": "phone_1",
-        "device_id": "phone_1",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "message_id": "msg_1",
         "content": "hello hermes",
         "content_type": "text",
-        "seq": 7,
         "client_message_id": "cm_1",
     })
 
-    assert adapter._ws.sent[0] == {"type": "ack", "seq": 7}
+    assert adapter._ws.sent[0] == {"type": "message_ack", "message_id": "msg_1"}
     adapter.handle_message.assert_awaited_once()
     event = adapter.handle_message.await_args.args[0]
     assert event.text == "hello hermes"
     assert event.message_type == MessageType.TEXT
     assert event.message_id == "cm_1"
     assert event.source.platform == Platform.BOSONRELAY
-    assert event.source.chat_id == "phone_1"
-    assert event.source.user_id == "phone_1"
+    assert event.source.chat_id == "acct_1"
+    assert event.source.user_id == "acct_1"
     assert event.source.chat_type == "dm"
 
 
@@ -118,7 +122,9 @@ async def test_command_message_uses_command_type():
 
     await adapter._handle_frame({
         "type": "message",
-        "from": "phone_1",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "message_id": "msg_2",
         "content": "/new",
         "content_type": "text",
     })
@@ -134,44 +140,48 @@ async def test_audio_message_is_acknowledged_and_rejected_without_dispatch():
 
     await adapter._handle_frame({
         "type": "message",
-        "from": "phone_1",
-        "device_id": "phone_1",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "message_id": "msg_audio",
         "content_type": "audio",
         "audio": {"base64": "abc"},
-        "seq": 8,
     })
 
-    assert adapter._ws.sent[0] == {"type": "ack", "seq": 8}
+    assert adapter._ws.sent[0] == {"type": "message_ack", "message_id": "msg_audio"}
     assert adapter._ws.sent[1]["type"] == "message"
-    assert adapter._ws.sent[1]["device_id"] == "phone_1"
+    assert adapter._ws.sent[1]["account_id"] == "acct_1"
+    assert adapter._ws.sent[1]["backend_id"] == "bk_test"
     assert adapter._ws.sent[1]["content"] == UNSUPPORTED_MEDIA_TEXT
     adapter.handle_message.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_send_delivers_text_message_to_device_id():
+async def test_send_delivers_text_message_to_account_id():
     adapter = _make_adapter()
 
-    result = await adapter.send("phone_1", "hi back")
+    result = await adapter.send("acct_1", "hi back")
 
     assert result.success is True
     sent = adapter._ws.sent[-1]
     assert sent["type"] == "message"
-    assert sent["from"] == "bk_test"
-    assert sent["to"] == "phone_1"
-    assert sent["device_id"] == "phone_1"
+    assert sent["account_id"] == "acct_1"
+    assert sent["backend_id"] == "bk_test"
+    assert sent["message_id"] == result.message_id
     assert sent["content"] == "hi back"
     assert sent["content_type"] == "text"
+    assert "device_id" not in sent
+    assert "from" not in sent
+    assert "to" not in sent
 
 
 @pytest.mark.asyncio
 async def test_history_request_returns_filtered_transcript_page():
     adapter = _make_adapter()
     source = adapter.build_source(
-        chat_id="phone_1",
+        chat_id="acct_1",
         chat_name="Chao iPhone",
         chat_type="dm",
-        user_id="phone_1",
+        user_id="acct_1",
         user_name="Chao iPhone",
     )
     session_key = build_session_key(source)
@@ -190,7 +200,8 @@ async def test_history_request_returns_filtered_transcript_page():
 
     await adapter._handle_frame({
         "type": "history_request",
-        "app_id": "phone_1",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
         "session_key": "app-session",
         "before_timestamp": "2026-05-01T00:00:03Z",
         "limit": 1,
@@ -198,19 +209,100 @@ async def test_history_request_returns_filtered_transcript_page():
 
     sent = adapter._ws.sent[-1]
     assert sent["type"] == "history_response"
-    assert sent["app_id"] == "phone_1"
+    assert sent["account_id"] == "acct_1"
+    assert sent["backend_id"] == "bk_test"
     assert sent["session_key"] == "app-session"
     assert sent["messages"] == [
-        {"role": "assistant", "content": "two", "timestamp": "2026-05-01T00:00:02Z"}
+        {
+            "role": "assistant",
+            "content": "two",
+            "timestamp": "2026-05-01T00:00:02Z",
+            "message_id": "history-1",
+        }
     ]
     assert sent["has_more"] is True
     assert sent["error"] is None
+
+
+def test_register_frame_uses_router_v2_backend_register():
+    adapter = _make_adapter({"backend_id": "bk_configured", "resume_id": "resume_1"})
+    adapter._backend_id = "bk_configured"
+    adapter._token = "tok"
+    adapter._resume_id = "resume_1"
+
+    assert adapter._register_frame() == {
+        "type": "backend_register",
+        "backend_id": "bk_configured",
+        "backend_label": "Test Relay",
+        "backend_token": "tok",
+        "resume_id": "resume_1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_pairs_list_loads_account_labels():
+    adapter = _make_adapter()
+
+    await adapter._handle_frame({
+        "type": "pairs_list",
+        "pairs": [
+            {
+                "account_id": "acct_1",
+                "terminal_label": "Chao iPhone",
+                "backend_id": "bk_test",
+            },
+            {
+                "account_id": "acct_2",
+                "terminal_label": "iPad",
+                "backend_id": "bk_other",
+            },
+        ],
+    })
+
+    assert adapter._paired_accounts == {"acct_1": "Chao iPhone"}
+
+
+@pytest.mark.asyncio
+async def test_pairs_list_accepts_canonical_backends_shape():
+    adapter = _make_adapter()
+
+    await adapter._handle_frame({
+        "type": "pairs_list",
+        "account_id": "acct_1",
+        "terminal_label": "Chao iPhone",
+        "backends": [
+            {"backend_id": "bk_other", "backend_label": "Other"},
+            {"backend_id": "bk_test", "backend_label": "Test Relay"},
+        ],
+    })
+
+    assert adapter._paired_accounts == {"acct_1": "Chao iPhone"}
+
+
+@pytest.mark.asyncio
+async def test_account_session_frames_update_account_labels():
+    adapter = _make_adapter()
+
+    await adapter._handle_frame({
+        "type": "account_session_active",
+        "account_id": "acct_1",
+        "terminal_label": "Chao iPhone",
+    })
+    assert adapter._paired_accounts["acct_1"] == "Chao iPhone"
+
+    await adapter._handle_frame({
+        "type": "unpaired",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+    })
+    assert "acct_1" not in adapter._paired_accounts
 
 
 def test_env_overrides_enable_bosonrelay(monkeypatch):
     monkeypatch.setenv("BOSONRELAY_GATEWAY_URL", "wss://relay.example/ws")
     monkeypatch.setenv("BOSONRELAY_LABEL", "Env Relay")
     monkeypatch.setenv("BOSONRELAY_TOKEN", "env-token")
+    monkeypatch.setenv("BOSONRELAY_BACKEND_ID", "bk_env")
     monkeypatch.setenv("BOSONRELAY_HOME_CHANNEL", "phone_home")
 
     config = GatewayConfig()
@@ -221,8 +313,35 @@ def test_env_overrides_enable_bosonrelay(monkeypatch):
     assert platform_config.token == "env-token"
     assert platform_config.extra["gateway_url"] == "wss://relay.example/ws"
     assert platform_config.extra["label"] == "Env Relay"
+    assert platform_config.extra["backend_id"] == "bk_env"
     assert platform_config.home_channel.chat_id == "phone_home"
     assert Platform.BOSONRELAY in config.get_connected_platforms()
+
+
+def test_configured_backend_id_is_used():
+    adapter = _make_adapter({"backend_id": "bk_config"})
+
+    assert adapter.settings.backend_id == "bk_config"
+
+
+def test_generated_backend_id_is_persisted(tmp_path):
+    cfg = PlatformConfig(
+        enabled=True,
+        extra={
+            "gateway_url": "wss://router.example/ws",
+            "label": "Test Relay",
+            "token": "tok",
+        },
+    )
+
+    with patch("gateway.platforms.bosonrelay.get_hermes_home", return_value=tmp_path):
+        first = BosonRelayAdapter(cfg)
+        second = BosonRelayAdapter(cfg)
+
+    assert first.settings.backend_id.startswith("hermes-bosonrelay-")
+    assert second.settings.backend_id == first.settings.backend_id
+    state = json.loads((tmp_path / STATE_FILE_NAME).read_text(encoding="utf-8"))
+    assert state["backend_id"] == first.settings.backend_id
 
 
 def test_yaml_config_with_no_extra_uses_default_gateway():

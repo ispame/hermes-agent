@@ -1,7 +1,7 @@
 """BosonRelay gateway platform adapter.
 
 BosonRelay connects Hermes to the public Boson Router WebSocket used by the
-OpenClaw Remote iPhone app. V1 supports text DMs only.
+OpenClaw Remote app. Router V2 supports account-scoped text DMs only.
 """
 
 from __future__ import annotations
@@ -134,6 +134,31 @@ def _persist_resume_id(resume_id: str) -> None:
     _save_state(state)
 
 
+def _resolve_backend_id(configured_backend_id: Any) -> str:
+    configured = str(configured_backend_id or "").strip()
+    if configured:
+        return configured
+    state = _load_state()
+    persisted = str(state.get("backend_id") or "").strip()
+    if persisted:
+        return persisted
+    generated = f"hermes-bosonrelay-{secrets.token_hex(4)}"
+    state["backend_id"] = generated
+    _save_state(state)
+    return generated
+
+
+def _persist_backend_id(backend_id: str) -> None:
+    backend_id = backend_id.strip()
+    if not backend_id:
+        return
+    state = _load_state()
+    if state.get("backend_id") == backend_id:
+        return
+    state["backend_id"] = backend_id
+    _save_state(state)
+
+
 def _normalize_gateway_url(value: str) -> str:
     raw = (value or DEFAULT_GATEWAY_URL).strip()
     if not raw:
@@ -180,6 +205,7 @@ class BosonRelaySettings:
     gateway_url: str
     label: str
     token: str
+    backend_id: str
     resume_id: str
     auto_approve_pairs: bool
     heartbeat_interval: float
@@ -217,6 +243,10 @@ class BosonRelaySettings:
                 or os.getenv("BOSONRELAY_LABEL")
                 or DEFAULT_LABEL
             ).strip() or DEFAULT_LABEL,
+            backend_id=_resolve_backend_id(
+                extra.get("backend_id")
+                or os.getenv("BOSONRELAY_BACKEND_ID")
+            ),
             token=token,
             resume_id=_resolve_resume_id(
                 extra.get("resume_id")
@@ -252,10 +282,10 @@ class BosonRelayAdapter(BasePlatformAdapter):
         self._reconnect_task: Optional[asyncio.Task] = None
         self._registered_event: Optional[asyncio.Event] = None
         self._registration_error: Optional[str] = None
-        self._backend_id: Optional[str] = None
+        self._backend_id: Optional[str] = self.settings.backend_id
         self._token = self.settings.token
         self._resume_id = self.settings.resume_id
-        self._paired_devices: dict[str, str] = {}
+        self._paired_accounts: dict[str, str] = {}
         self._qr_printed_backend_id: Optional[str] = None
         self._closing = False
         self._want_connection = False
@@ -338,19 +368,23 @@ class BosonRelayAdapter(BasePlatformAdapter):
             )
 
         target = str(chat_id)
-        if metadata and metadata.get("device_id"):
-            target = str(metadata["device_id"])
+        if metadata:
+            target = str(
+                metadata.get("account_id")
+                or metadata.get("device_id")
+                or target
+            )
 
-        client_message_id = f"hermes-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+        message_id = f"hermes-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
         frame = {
             "type": "message",
-            "from": self._backend_id,
-            "to": target,
-            "device_id": target,
+            "account_id": target,
+            "backend_id": self._backend_id,
+            "message_id": message_id,
             "content": content,
             "content_type": "text",
             "timestamp": _utc_timestamp(),
-            "client_message_id": client_message_id,
+            "client_message_id": message_id,
         }
 
         try:
@@ -358,17 +392,17 @@ class BosonRelayAdapter(BasePlatformAdapter):
         except Exception as exc:
             return SendResult(success=False, error=str(exc), retryable=True)
 
-        return SendResult(success=True, message_id=client_message_id, raw_response=frame)
+        return SendResult(success=True, message_id=message_id, raw_response=frame)
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         return {
             "id": chat_id,
-            "name": self._paired_devices.get(str(chat_id), str(chat_id)),
+            "name": self._paired_accounts.get(str(chat_id), str(chat_id)),
             "type": "dm",
         }
 
-    async def send_typing(self, chat_id: str, is_typing: bool = True) -> None:
-        del chat_id, is_typing
+    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
+        del chat_id, metadata
         return None
 
     async def _open_connection(self) -> bool:
@@ -427,11 +461,12 @@ class BosonRelayAdapter(BasePlatformAdapter):
 
     def _register_frame(self) -> dict[str, Any]:
         frame: dict[str, Any] = {
-            "type": "register",
-            "client_type": "backend",
-            "label": self.settings.label,
-            "token": self._token,
+            "type": "backend_register",
+            "backend_id": self._backend_id or self.settings.backend_id,
+            "backend_label": self.settings.label,
         }
+        if self._token:
+            frame["backend_token"] = self._token
         if self._resume_id:
             frame["resume_id"] = self._resume_id
         return frame
@@ -529,14 +564,14 @@ class BosonRelayAdapter(BasePlatformAdapter):
     async def _handle_frame(self, frame: dict[str, Any]) -> None:
         frame_type = str(frame.get("type") or "")
 
-        if frame_type == "registered":
+        if frame_type in ("backend_registered", "registered"):
             await self._handle_registered(frame)
         elif frame_type == "pair_request":
             await self._handle_pair_request(frame)
-        elif frame_type == "device_connected":
-            self._handle_device_connected(frame)
-        elif frame_type == "device_disconnected":
-            self._handle_device_disconnected(frame)
+        elif frame_type in ("account_session_active", "device_connected"):
+            self._handle_account_session_active(frame)
+        elif frame_type in ("account_session_inactive", "device_disconnected"):
+            self._handle_account_session_inactive(frame)
         elif frame_type == "message":
             await self._handle_message_frame(frame)
         elif frame_type == "history_request":
@@ -545,19 +580,22 @@ class BosonRelayAdapter(BasePlatformAdapter):
             await self._send_json({"type": "pong", "timestamp": _utc_timestamp()})
         elif frame_type == "pong":
             logger.debug("[BosonRelay] Received pong")
-        elif frame_type == "ack":
-            logger.debug("[BosonRelay] Received ack for seq=%s", frame.get("seq"))
-        elif frame_type == "delivery_failed":
+        elif frame_type in ("message_ack", "ack"):
+            logger.debug(
+                "[BosonRelay] Received message ack for message_id=%s",
+                frame.get("message_id") or frame.get("seq"),
+            )
+        elif frame_type in ("message_delivery_failed", "delivery_failed"):
             logger.warning(
-                "[BosonRelay] Delivery failed for seq=%s reason=%s",
-                frame.get("seq"),
+                "[BosonRelay] Delivery failed for message_id=%s reason=%s",
+                frame.get("message_id") or frame.get("seq"),
                 frame.get("reason"),
             )
         elif frame_type in ("unpair", "unpaired"):
-            target_id = str(frame.get("target_id") or "")
-            if target_id:
-                self._paired_devices.pop(target_id, None)
-                logger.info("[BosonRelay] Device unpaired: %s", target_id)
+            account_id = self._extract_account_id(frame)
+            if account_id:
+                self._paired_accounts.pop(account_id, None)
+                logger.info("[BosonRelay] Account unpaired: %s", account_id)
         elif frame_type == "pairs_list":
             self._handle_pairs_list(frame)
         elif frame_type == "error":
@@ -573,7 +611,14 @@ class BosonRelayAdapter(BasePlatformAdapter):
         if frame.get("success") is False:
             self._registration_error = str(frame.get("error") or "registration rejected")
         else:
-            self._backend_id = str(frame.get("client_id") or frame.get("backend_id") or "")
+            self._backend_id = str(
+                frame.get("backend_id")
+                or frame.get("client_id")
+                or self._backend_id
+                or self.settings.backend_id
+            )
+            if self._backend_id:
+                _persist_backend_id(self._backend_id)
             token = str(frame.get("token") or "").strip()
             if token:
                 self._token = token
@@ -593,75 +638,77 @@ class BosonRelayAdapter(BasePlatformAdapter):
                 logger.debug("[BosonRelay] Failed to request pair list: %s", exc)
 
     async def _handle_pair_request(self, frame: dict[str, Any]) -> None:
-        app_id = str(
-            frame.get("from_app_id")
-            or frame.get("app_id")
-            or frame.get("target_app_id")
-            or ""
-        )
-        app_label = str(
-            frame.get("from_app_label")
+        account_id = self._extract_account_id(frame)
+        account_label = str(
+            frame.get("terminal_label")
+            or frame.get("from_app_label")
             or frame.get("label")
-            or app_id
-            or "Boson device"
+            or account_id
+            or "Boson account"
         )
-        if not app_id:
-            logger.warning("[BosonRelay] Pair request missing app id")
+        if not account_id:
+            logger.warning("[BosonRelay] Pair request missing account id")
             return
 
-        self._paired_devices[app_id] = app_label
+        self._paired_accounts[account_id] = account_label
         approve = bool(self.settings.auto_approve_pairs)
         logger.info(
             "[BosonRelay] %s Router pair request from %s (%s)",
             "Approving" if approve else "Rejecting",
-            app_label,
-            app_id,
+            account_label,
+            account_id,
         )
         await self._send_json({
             "type": "pair_response",
-            "target_app_id": app_id,
-            "approve": approve,
+            "account_id": account_id,
             "backend_id": self._backend_id or "",
+            "approved": approve,
+            "backend_label": self.settings.label,
         })
 
-    def _handle_device_connected(self, frame: dict[str, Any]) -> None:
-        device_id = str(frame.get("device_id") or frame.get("app_id") or "")
-        if not device_id:
+    def _handle_account_session_active(self, frame: dict[str, Any]) -> None:
+        account_id = self._extract_account_id(frame)
+        if not account_id:
             return
-        label = str(frame.get("label") or frame.get("app_label") or device_id)
-        self._paired_devices[device_id] = label
-        logger.info("[BosonRelay] Device connected: %s (%s)", label, device_id)
+        label = str(
+            frame.get("terminal_label")
+            or frame.get("label")
+            or frame.get("app_label")
+            or account_id
+        )
+        self._paired_accounts[account_id] = label
+        logger.info("[BosonRelay] Account session active: %s (%s)", label, account_id)
 
-    def _handle_device_disconnected(self, frame: dict[str, Any]) -> None:
-        device_id = str(frame.get("device_id") or frame.get("app_id") or "")
-        if device_id:
-            logger.info("[BosonRelay] Device disconnected: %s", device_id)
+    def _handle_account_session_inactive(self, frame: dict[str, Any]) -> None:
+        account_id = self._extract_account_id(frame)
+        if account_id:
+            logger.info("[BosonRelay] Account session inactive: %s", account_id)
 
     async def _handle_message_frame(self, frame: dict[str, Any]) -> None:
-        seq = frame.get("seq")
-        if seq is not None:
-            await self._send_json({"type": "ack", "seq": seq})
+        message_id = str(frame.get("message_id") or frame.get("seq") or "").strip()
+        if message_id:
+            await self._send_json({"type": "message_ack", "message_id": message_id})
 
-        device_id = str(frame.get("device_id") or frame.get("from") or "")
-        if not device_id:
-            logger.warning("[BosonRelay] Message frame missing device id")
+        account_id = self._extract_account_id(frame)
+        if not account_id:
+            logger.warning("[BosonRelay] Message frame missing account id")
             return
 
         content_type = str(frame.get("content_type") or "text").lower()
         if content_type != "text" or frame.get("audio") or frame.get("media"):
-            await self.send(device_id, UNSUPPORTED_MEDIA_TEXT)
+            await self.send(account_id, UNSUPPORTED_MEDIA_TEXT)
             return
 
         content = str(frame.get("content") or "")
         if not content.strip():
             return
 
-        label = self._paired_devices.get(device_id, device_id)
+        label = self._paired_accounts.get(account_id, account_id)
         source = self.build_source(
-            chat_id=device_id,
+            chat_id=account_id,
             chat_name=label,
             chat_type="dm",
-            user_id=device_id,
+            user_id=account_id,
             user_name=label,
         )
         message_type = MessageType.COMMAND if content.startswith("/") else MessageType.TEXT
@@ -684,10 +731,10 @@ class BosonRelayAdapter(BasePlatformAdapter):
         await self.handle_message(event)
 
     async def _handle_history_request(self, frame: dict[str, Any]) -> None:
-        app_id = str(frame.get("app_id") or frame.get("device_id") or frame.get("from") or "")
+        account_id = self._extract_account_id(frame)
         session_key = str(frame.get("session_key") or "")
-        if not app_id:
-            logger.warning("[BosonRelay] History request missing app id")
+        if not account_id:
+            logger.warning("[BosonRelay] History request missing account id")
             return
 
         messages: list[dict[str, str]] = []
@@ -695,14 +742,14 @@ class BosonRelayAdapter(BasePlatformAdapter):
         error: Optional[str] = None
 
         try:
-            messages, has_more = self._load_history_for_device(app_id, frame)
+            messages, has_more = self._load_history_for_device(account_id, frame)
         except Exception as exc:
-            logger.warning("[BosonRelay] Failed to load history for %s: %s", app_id, exc)
+            logger.warning("[BosonRelay] Failed to load history for %s: %s", account_id, exc)
             error = str(exc)
 
         await self._send_json({
             "type": "history_response",
-            "app_id": app_id,
+            "account_id": account_id,
             "backend_id": self._backend_id or "",
             "session_key": session_key,
             "messages": messages,
@@ -712,7 +759,7 @@ class BosonRelayAdapter(BasePlatformAdapter):
 
     def _load_history_for_device(
         self,
-        app_id: str,
+        account_id: str,
         frame: dict[str, Any],
     ) -> tuple[list[dict[str, str]], bool]:
         session_store = getattr(self, "_session_store", None)
@@ -720,11 +767,11 @@ class BosonRelayAdapter(BasePlatformAdapter):
             return [], False
 
         source = self.build_source(
-            chat_id=app_id,
-            chat_name=self._paired_devices.get(app_id, app_id),
+            chat_id=account_id,
+            chat_name=self._paired_accounts.get(account_id, account_id),
             chat_type="dm",
-            user_id=app_id,
-            user_name=self._paired_devices.get(app_id, app_id),
+            user_id=account_id,
+            user_name=self._paired_accounts.get(account_id, account_id),
         )
         session_key = build_session_key(
             source,
@@ -743,7 +790,11 @@ class BosonRelayAdapter(BasePlatformAdapter):
         if entry is None:
             return [], False
 
-        transcript = session_store.load_transcript(entry.session_id)
+        load_merged = getattr(session_store, "load_merged_transcript", None)
+        if callable(load_merged):
+            transcript = load_merged(entry)
+        else:
+            transcript = session_store.load_transcript(entry.session_id)
         history = self._transcript_to_history_items(transcript)
         before_ts = _parse_timestamp(frame.get("before_timestamp"))
         if before_ts:
@@ -786,26 +837,64 @@ class BosonRelayAdapter(BasePlatformAdapter):
                 or msg.get("time")
                 or _utc_timestamp()
             )
+            message_id = str(
+                msg.get("message_id")
+                or msg.get("id")
+                or f"history-{len(items)}"
+            )
             items.append({
                 "role": role,
                 "content": text,
                 "timestamp": timestamp,
+                "message_id": message_id,
             })
         items.sort(key=lambda item: _parse_timestamp(item.get("timestamp")))
         return items
 
     def _handle_pairs_list(self, frame: dict[str, Any]) -> None:
-        pairs = frame.get("pairs") or []
+        pairs = frame.get("pairs")
         if not isinstance(pairs, list):
+            backends = frame.get("backends") or []
+            account_id = self._extract_account_id(frame)
+            if isinstance(backends, list) and account_id:
+                for backend in backends:
+                    if not isinstance(backend, dict):
+                        continue
+                    if str(backend.get("backend_id") or "") != (self._backend_id or ""):
+                        continue
+                    self._paired_accounts[account_id] = str(
+                        frame.get("terminal_label")
+                        or backend.get("backend_label")
+                        or account_id
+                    )
+            logger.info("[BosonRelay] Loaded %d paired account(s)", len(self._paired_accounts))
             return
         for pair in pairs:
             if not isinstance(pair, dict):
                 continue
-            app_id = str(pair.get("app_id") or "")
-            if not app_id:
+            if str(pair.get("backend_id") or self._backend_id or "") != (self._backend_id or ""):
                 continue
-            self._paired_devices[app_id] = str(pair.get("app_label") or app_id)
-        logger.info("[BosonRelay] Loaded %d paired device(s)", len(self._paired_devices))
+            account_id = self._extract_account_id(pair)
+            if not account_id:
+                continue
+            self._paired_accounts[account_id] = str(
+                pair.get("terminal_label")
+                or pair.get("app_label")
+                or account_id
+            )
+        logger.info("[BosonRelay] Loaded %d paired account(s)", len(self._paired_accounts))
+
+    def _extract_account_id(self, frame: dict[str, Any]) -> str:
+        return str(
+            frame.get("account_id")
+            or frame.get("device_id")
+            or frame.get("app_id")
+            or frame.get("from_app_id")
+            or frame.get("target_app_id")
+            or frame.get("target_id")
+            or frame.get("from")
+            or ""
+        )
 
     async def _send_json(self, frame: dict[str, Any]) -> None:
         ws = self._ws
@@ -821,7 +910,7 @@ class BosonRelayAdapter(BasePlatformAdapter):
     def _build_pairing_uri(self) -> str:
         return "openclaw://connect?" + urlencode({
             "gateway": self.settings.gateway_url,
-            "agentId": self._backend_id or "",
+            "backendId": self._backend_id or "",
             "token": self._token,
             "platform": "hermes",
             "label": self.settings.label,

@@ -391,6 +391,11 @@ class SessionEntry:
     resume_reason: Optional[str] = None  # e.g. "restart_timeout"
     last_resume_marked_at: Optional[datetime] = None
 
+    # When a session is auto-reset (idle/daily), the previous session_id is
+    # stored here so the new session can auto-merge history from it.  This
+    # gives users transparent continuity without manual /resume.
+    previous_session_id: Optional[str] = None
+
     def to_dict(self) -> Dict[str, Any]:
         result = {
             "session_key": self.session_key,
@@ -417,6 +422,7 @@ class SessionEntry:
                 if self.last_resume_marked_at
                 else None
             ),
+            "previous_session_id": self.previous_session_id,
         }
         if self.origin:
             result["origin"] = self.origin.to_dict()
@@ -465,6 +471,7 @@ class SessionEntry:
             resume_pending=data.get("resume_pending", False),
             resume_reason=data.get("resume_reason"),
             last_resume_marked_at=last_resume_marked_at,
+            previous_session_id=data.get("previous_session_id"),
         )
 
 
@@ -791,6 +798,7 @@ class SessionStore:
                 was_auto_reset=was_auto_reset,
                 auto_reset_reason=auto_reset_reason,
                 reset_had_activity=reset_had_activity,
+                previous_session_id=db_end_session_id,
             )
 
             self._entries[session_key] = entry
@@ -799,6 +807,7 @@ class SessionStore:
                 "session_id": session_id,
                 "source": source.platform.value,
                 "user_id": source.user_id,
+                "parent_session_id": db_end_session_id,
             }
 
         # SQLite operations outside the lock
@@ -1011,6 +1020,7 @@ class SessionStore:
                 display_name=old_entry.display_name,
                 platform=old_entry.platform,
                 chat_type=old_entry.chat_type,
+                previous_session_id=db_end_session_id,
             )
 
             self._entries[session_key] = new_entry
@@ -1019,6 +1029,7 @@ class SessionStore:
                 "session_id": session_id,
                 "source": old_entry.platform.value if old_entry.platform else "unknown",
                 "user_id": old_entry.origin.user_id if old_entry.origin else None,
+                "parent_session_id": db_end_session_id,
             }
 
         if self._db and db_end_session_id:
@@ -1215,6 +1226,65 @@ class SessionStore:
             return jsonl_messages
 
         return db_messages
+
+    def load_merged_transcript(
+        self,
+        session_entry: "SessionEntry",
+        _visited: Optional[set] = None,
+    ) -> List[Dict[str, Any]]:
+        """Load messages for session_entry, recursively merging parent sessions.
+
+        When a session is auto-reset (idle/daily) its ``previous_session_id``
+        points to the expired session.  This method returns the full chronological
+        chain so users get seamless history without manual ``/resume``.
+
+        Cycles are guarded via ``_visited`` to prevent infinite loops.
+        """
+        if _visited is None:
+            _visited = set()
+
+        # Guard against cycles (shouldn't happen but be safe)
+        if session_entry.session_id in _visited:
+            logger.warning("Session %s already visited — skipping to prevent loop",
+                           session_entry.session_id)
+            return self.load_transcript(session_entry.session_id)
+        _visited.add(session_entry.session_id)
+
+        # Load messages for this session
+        messages = self.load_transcript(session_entry.session_id)
+
+        # Recursively prepend parent session messages
+        if session_entry.previous_session_id:
+            parent_entry = self.get_session_entry_by_id(session_entry.previous_session_id)
+            if parent_entry:
+                parent_messages = self.load_merged_transcript(
+                    parent_entry, _visited=_visited,
+                )
+                messages = parent_messages + messages
+            elif self._db:
+                # Parent entry not in _entries (not currently loaded) — fetch its
+                # messages directly from SQLite so the chain is still complete.
+                try:
+                    parent_messages = self._db.get_messages_as_conversation(
+                        session_entry.previous_session_id,
+                    )
+                    messages = parent_messages + messages
+                except Exception as e:
+                    logger.debug("Could not load parent session %s from DB: %s",
+                                 session_entry.previous_session_id, e)
+
+        return messages
+
+    def get_session_entry_by_id(self, session_id: str) -> Optional["SessionEntry"]:
+        """Look up a SessionEntry by session_id across all loaded entries.
+
+        This scans all session_key entries to find one with a matching session_id.
+        Used by load_merged_transcript to resolve parent session references.
+        """
+        for entry in self._entries.values():
+            if entry.session_id == session_id:
+                return entry
+        return None
 
 
 def build_session_context(

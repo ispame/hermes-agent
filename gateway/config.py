@@ -1117,14 +1117,23 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
     bosonrelay_enabled = _coerce_bool(os.getenv("BOSONRELAY_ENABLED"), False)
     bosonrelay_gateway_url = os.getenv("BOSONRELAY_GATEWAY_URL", "").strip()
     bosonrelay_token = os.getenv("BOSONRELAY_TOKEN", "").strip()
+    bosonrelay_backend_id = os.getenv("BOSONRELAY_BACKEND_ID", "").strip()
     bosonrelay_resume_id = os.getenv("BOSONRELAY_RESUME_ID", "").strip()
-    if bosonrelay_enabled or bosonrelay_gateway_url or bosonrelay_token or bosonrelay_resume_id:
+    if (
+        bosonrelay_enabled
+        or bosonrelay_gateway_url
+        or bosonrelay_token
+        or bosonrelay_backend_id
+        or bosonrelay_resume_id
+    ):
         if Platform.BOSONRELAY not in config.platforms:
             config.platforms[Platform.BOSONRELAY] = PlatformConfig()
         config.platforms[Platform.BOSONRELAY].enabled = True
         if bosonrelay_token:
             config.platforms[Platform.BOSONRELAY].token = bosonrelay_token
             config.platforms[Platform.BOSONRELAY].extra["token"] = bosonrelay_token
+        if bosonrelay_backend_id:
+            config.platforms[Platform.BOSONRELAY].extra["backend_id"] = bosonrelay_backend_id
         if bosonrelay_resume_id:
             config.platforms[Platform.BOSONRELAY].extra["resume_id"] = bosonrelay_resume_id
         config.platforms[Platform.BOSONRELAY].extra.update({
