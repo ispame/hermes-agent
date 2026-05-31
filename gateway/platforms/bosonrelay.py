@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -262,6 +263,78 @@ def _pretty_json(value: Any) -> str:
 
 
 @dataclass(frozen=True)
+class RecordingCorrelation:
+    recording_id: Optional[str]
+    client_message_id: Optional[str]
+    recording_type: Optional[str]
+
+
+@dataclass(frozen=True)
+class RecordingReplyParseResult:
+    display_text: str
+    events: list[dict[str, Any]]
+
+
+_RECORDING_EVENT_BLOCK_RE = re.compile(
+    r"```boson-recording-event\s*([\s\S]*?)```",
+    re.MULTILINE,
+)
+
+
+def _recording_correlation_from_frame(frame: dict[str, Any]) -> Optional[RecordingCorrelation]:
+    asr = frame.get("asr")
+    if not isinstance(asr, dict) or asr.get("intent") != "recording":
+        return None
+    return RecordingCorrelation(
+        recording_id=str(asr.get("recording_id") or "").strip() or None,
+        client_message_id=str(frame.get("client_message_id") or "").strip() or None,
+        recording_type=str(asr.get("recording_type") or "").strip() or None,
+    )
+
+
+def _normalize_recording_event(value: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(value, dict):
+        return None
+    title = str(value.get("title") or "").strip()
+    content = str(value.get("content") or "").strip()
+    if not title and not content:
+        return None
+    kind = str(value.get("kind") or "subtask").strip() or "subtask"
+    event: dict[str, Any] = {
+        "kind": kind,
+        "title": title or "录音子任务",
+        "content": content,
+    }
+    status = str(value.get("status") or "").strip()
+    if status:
+        event["status"] = status
+    data = value.get("data")
+    if isinstance(data, dict):
+        event["data"] = data
+    return event
+
+
+def _extract_recording_events_from_reply(text: str) -> RecordingReplyParseResult:
+    events: list[dict[str, Any]] = []
+
+    def replace_block(match: re.Match[str]) -> str:
+        raw_body = match.group(1).strip()
+        try:
+            parsed = json.loads(raw_body)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return match.group(0)
+        values = parsed if isinstance(parsed, list) else [parsed]
+        for value in values:
+            event = _normalize_recording_event(value)
+            if event:
+                events.append(event)
+        return ""
+
+    display_text = _RECORDING_EVENT_BLOCK_RE.sub(replace_block, text).strip()
+    return RecordingReplyParseResult(display_text=display_text, events=events)
+
+
+@dataclass(frozen=True)
 class BosonRelaySettings:
     gateway_url: str
     label: str
@@ -347,6 +420,7 @@ class BosonRelayAdapter(BasePlatformAdapter):
         self._token = self.settings.token
         self._resume_id = self.settings.resume_id
         self._paired_accounts: dict[str, str] = {}
+        self._recording_correlations: dict[str, RecordingCorrelation] = {}
         self._qr_printed_backend_id: Optional[str] = None
         self._closing = False
         self._want_connection = False
@@ -435,6 +509,23 @@ class BosonRelayAdapter(BasePlatformAdapter):
                 or metadata.get("device_id")
                 or target
             )
+
+        correlation = self._recording_correlations.get(target)
+        parsed_reply = (
+            _extract_recording_events_from_reply(content)
+            if correlation
+            else RecordingReplyParseResult(display_text=content, events=[])
+        )
+        for event in parsed_reply.events:
+            await self._send_recording_event(target, correlation, event)
+        if correlation and parsed_reply.display_text:
+            await self._send_recording_event(target, correlation, {
+                "kind": "agent_reply",
+                "title": "Agent 回复",
+                "content": parsed_reply.display_text,
+                "status": "completed",
+            })
+        content = parsed_reply.display_text if correlation else content
 
         message_id = f"hermes-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
         frame = {
@@ -773,6 +864,12 @@ class BosonRelayAdapter(BasePlatformAdapter):
         content = str(frame.get("content") or "")
         if not content.strip():
             return
+
+        recording_correlation = _recording_correlation_from_frame(frame)
+        if recording_correlation:
+            self._recording_correlations[account_id] = recording_correlation
+        else:
+            self._recording_correlations.pop(account_id, None)
 
         label = self._paired_accounts.get(account_id, account_id)
         source = self.build_source(
@@ -1325,6 +1422,34 @@ class BosonRelayAdapter(BasePlatformAdapter):
             or frame.get("from")
             or ""
         )
+
+    async def _send_recording_event(
+        self,
+        account_id: str,
+        correlation: Optional[RecordingCorrelation],
+        event: dict[str, Any],
+    ) -> None:
+        if correlation is None:
+            return
+        frame: dict[str, Any] = {
+            "type": "recording_event",
+            "account_id": account_id,
+            "backend_id": self._backend_id or "",
+            "recording_id": correlation.recording_id,
+            "client_message_id": correlation.client_message_id,
+            "event_id": f"recording-event-{secrets.token_hex(8)}",
+            "kind": str(event.get("kind") or "subtask"),
+            "title": str(event.get("title") or "录音子任务"),
+            "content": str(event.get("content") or ""),
+            "timestamp": _utc_timestamp(),
+        }
+        status = str(event.get("status") or "").strip()
+        if status:
+            frame["status"] = status
+        data = event.get("data")
+        if isinstance(data, dict):
+            frame["data"] = data
+        await self._send_json(frame)
 
     async def _send_json(self, frame: dict[str, Any]) -> None:
         ws = self._ws

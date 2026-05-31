@@ -175,6 +175,94 @@ async def test_send_delivers_text_message_to_account_id():
 
 
 @pytest.mark.asyncio
+async def test_recording_reply_emits_events_and_strips_structured_blocks():
+    adapter = _make_adapter()
+    adapter.handle_message = AsyncMock()
+
+    await adapter._handle_frame({
+        "type": "message",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "message_id": "msg_recording",
+        "client_message_id": "cm_recording",
+        "content": "请整理会议\n\n录音文本：\n今天讨论了路线图",
+        "content_type": "text",
+        "asr": {
+            "intent": "recording",
+            "recording_id": "recording_1",
+            "recording_type": "meeting",
+            "source": "phone",
+        },
+    })
+
+    reply = "\n".join([
+        "会议纪要已经整理完成。",
+        "```boson-recording-event",
+        json.dumps({
+            "kind": "artifact",
+            "title": "会议纪要文件",
+            "content": "meeting.md",
+            "status": "completed",
+            "data": {
+                "artifact": {
+                    "filename": "meeting.md",
+                    "mime_type": "text/markdown",
+                    "encoding": "utf8",
+                    "content": "# 会议纪要\n\n今天讨论了路线图。",
+                    "backend_path": "docs/meeting.md",
+                }
+            },
+        }, ensure_ascii=False),
+        "```",
+    ])
+    result = await adapter.send("acct_1", reply)
+
+    assert result.success is True
+    events = [frame for frame in adapter._ws.sent if frame["type"] == "recording_event"]
+    assert events == [
+        {
+            "type": "recording_event",
+            "account_id": "acct_1",
+            "backend_id": "bk_test",
+            "recording_id": "recording_1",
+            "client_message_id": "cm_recording",
+            "event_id": events[0]["event_id"],
+            "kind": "artifact",
+            "title": "会议纪要文件",
+            "content": "meeting.md",
+            "status": "completed",
+            "timestamp": events[0]["timestamp"],
+            "data": {
+                "artifact": {
+                    "filename": "meeting.md",
+                    "mime_type": "text/markdown",
+                    "encoding": "utf8",
+                    "content": "# 会议纪要\n\n今天讨论了路线图。",
+                    "backend_path": "docs/meeting.md",
+                }
+            },
+        },
+        {
+            "type": "recording_event",
+            "account_id": "acct_1",
+            "backend_id": "bk_test",
+            "recording_id": "recording_1",
+            "client_message_id": "cm_recording",
+            "event_id": events[1]["event_id"],
+            "kind": "agent_reply",
+            "title": "Agent 回复",
+            "content": "会议纪要已经整理完成。",
+            "status": "completed",
+            "timestamp": events[1]["timestamp"],
+        },
+    ]
+    message = adapter._ws.sent[-1]
+    assert message["type"] == "message"
+    assert message["content"] == "会议纪要已经整理完成。"
+    assert "boson-recording-event" not in message["content"]
+
+
+@pytest.mark.asyncio
 async def test_history_request_returns_filtered_transcript_page():
     adapter = _make_adapter()
     source = adapter.build_source(
