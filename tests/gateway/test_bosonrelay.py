@@ -216,12 +216,85 @@ async def test_history_request_returns_filtered_transcript_page():
         {
             "role": "assistant",
             "content": "two",
+            "content_type": "text",
             "timestamp": "2026-05-01T00:00:02Z",
             "message_id": "history-1",
         }
     ]
     assert sent["has_more"] is True
     assert sent["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_history_request_attaches_execution_trace_to_assistant_reply():
+    adapter = _make_adapter()
+    source = adapter.build_source(
+        chat_id="acct_1",
+        chat_name="Chao iPhone",
+        chat_type="dm",
+        user_id="acct_1",
+        user_name="Chao iPhone",
+    )
+    session_key = build_session_key(source)
+    transcript = [
+        {"role": "user", "content": "check disk", "timestamp": "2026-05-01T00:00:01Z"},
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning": "Need to inspect disk usage.",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": "{\"cmd\":\"df -h\"}"},
+                }
+            ],
+            "timestamp": "2026-05-01T00:00:02Z",
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "{\"output\":\"/dev/disk3s1 90%\"}",
+            "timestamp": "2026-05-01T00:00:03Z",
+        },
+        {
+            "role": "assistant",
+            "content": "系统盘使用率 90%。",
+            "reasoning": "Summarize the disk finding.",
+            "timestamp": "2026-05-01T00:00:04Z",
+        },
+    ]
+    store = SimpleNamespace(
+        _entries={session_key: SimpleNamespace(session_id="sess_1")},
+        _ensure_loaded=lambda: None,
+        load_transcript=lambda session_id: transcript,
+    )
+    adapter.set_session_store(store)
+
+    await adapter._handle_frame({
+        "type": "history_request",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "session_key": "app-session",
+        "limit": 10,
+    })
+
+    sent = adapter._ws.sent[-1]
+    assert [message["content"] for message in sent["messages"]] == [
+        "check disk",
+        "系统盘使用率 90%。",
+    ]
+    assistant = sent["messages"][1]
+    assert assistant["content_type"] == "text"
+    assert [item["kind"] for item in assistant["trace"]] == [
+        "reasoning",
+        "tool_call",
+        "tool_result",
+        "reasoning",
+    ]
+    assert assistant["trace"][1]["title"] == "Tool call: shell"
+    assert "df -h" in assistant["trace"][1]["content"]
+    assert "/dev/disk3s1" in assistant["trace"][2]["content"]
 
 
 @pytest.mark.asyncio

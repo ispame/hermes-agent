@@ -231,6 +231,36 @@ def _parse_timestamp(value: Any) -> float:
         return 0.0
 
 
+def _history_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        parts: list[str] = []
+        for part in value:
+            if isinstance(part, dict):
+                text = part.get("text") or part.get("content") or ""
+                if text:
+                    parts.append(str(text))
+            elif part:
+                parts.append(str(part))
+        return "\n".join(parts)
+    if isinstance(value, (dict, tuple)):
+        return json.dumps(value, ensure_ascii=False, indent=2)
+    return str(value)
+
+
+def _pretty_json(value: Any) -> str:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return ""
+        try:
+            return json.dumps(json.loads(stripped), ensure_ascii=False, indent=2)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return stripped
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
 @dataclass(frozen=True)
 class BosonRelaySettings:
     gateway_url: str
@@ -1085,43 +1115,171 @@ class BosonRelayAdapter(BasePlatformAdapter):
         has_more = len(history) > limit
         return history[-limit:], has_more
 
-    def _transcript_to_history_items(self, transcript: list[dict[str, Any]]) -> list[dict[str, str]]:
-        items: list[dict[str, str]] = []
+    def _transcript_to_history_items(self, transcript: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        pending_trace: list[dict[str, str]] = []
+
         for msg in transcript:
             role = str(msg.get("role") or "").lower()
-            if role not in ("user", "assistant"):
-                continue
-            content = msg.get("content")
-            if isinstance(content, list):
-                content = "\n".join(
-                    str(part.get("text") if isinstance(part, dict) else part)
-                    for part in content
-                    if part
-                )
-            if content is None:
-                continue
-            text = str(content)
-            if not text:
-                continue
             timestamp = str(
                 msg.get("timestamp")
                 or msg.get("created_at")
                 or msg.get("time")
                 or _utc_timestamp()
             )
+
+            if role in ("tool", "system"):
+                trace = self._trace_item_for_message(msg, len(pending_trace))
+                if trace:
+                    pending_trace.append(trace)
+                continue
+
+            if role == "session_meta":
+                continue
+
+            current_trace = self._trace_items_for_assistant(msg, timestamp)
+
+            if role not in ("user", "assistant"):
+                pending_trace.extend(current_trace)
+                continue
+
+            text = _history_text(msg.get("content"))
+            if not text:
+                pending_trace.extend(current_trace)
+                continue
+
+            if role == "user" and pending_trace and items:
+                items[-1].setdefault("trace", []).extend(pending_trace)
+                pending_trace = []
+
             message_id = str(
                 msg.get("message_id")
                 or msg.get("id")
                 or f"history-{len(items)}"
             )
-            items.append({
+            item: dict[str, Any] = {
                 "role": role,
                 "content": text,
+                "content_type": "text",
                 "timestamp": timestamp,
                 "message_id": message_id,
-            })
+            }
+            trace = pending_trace + current_trace
+            if trace:
+                item["trace"] = trace
+                pending_trace = []
+            items.append(item)
+
+        if pending_trace and items:
+            items[-1].setdefault("trace", []).extend(pending_trace)
+
         items.sort(key=lambda item: _parse_timestamp(item.get("timestamp")))
         return items
+
+    def _trace_items_for_assistant(
+        self,
+        msg: dict[str, Any],
+        timestamp: str,
+    ) -> list[dict[str, str]]:
+        trace: list[dict[str, str]] = []
+        reasoning = self._reasoning_text(msg)
+        if reasoning:
+            trace.append({
+                "trace_id": self._trace_id(msg, "reasoning", len(trace)),
+                "kind": "reasoning",
+                "title": "Reasoning",
+                "content": reasoning,
+                "timestamp": timestamp,
+            })
+
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for call in tool_calls:
+                if not isinstance(call, dict):
+                    continue
+                trace.append({
+                    "trace_id": self._trace_id(msg, "tool-call", len(trace), call),
+                    "kind": "tool_call",
+                    "title": f"Tool call: {self._tool_call_name(call)}",
+                    "content": _pretty_json(call),
+                    "timestamp": timestamp,
+                })
+        elif tool_calls:
+            trace.append({
+                "trace_id": self._trace_id(msg, "tool-call", len(trace)),
+                "kind": "tool_call",
+                "title": "Tool call",
+                "content": _pretty_json(tool_calls),
+                "timestamp": timestamp,
+            })
+        return trace
+
+    def _trace_item_for_message(
+        self,
+        msg: dict[str, Any],
+        index: int,
+    ) -> Optional[dict[str, str]]:
+        role = str(msg.get("role") or "").lower()
+        timestamp = str(
+            msg.get("timestamp")
+            or msg.get("created_at")
+            or msg.get("time")
+            or _utc_timestamp()
+        )
+        content = _history_text(msg.get("content"))
+        if role == "tool":
+            if not content:
+                content = _pretty_json({k: v for k, v in msg.items() if k != "role"})
+            return {
+                "trace_id": self._trace_id(msg, "tool-result", index),
+                "kind": "tool_result",
+                "title": str(msg.get("tool_name") or msg.get("name") or "Tool result"),
+                "content": _pretty_json(content),
+                "timestamp": timestamp,
+            }
+        if role == "system" and content:
+            return {
+                "trace_id": self._trace_id(msg, "system", index),
+                "kind": "system",
+                "title": "System",
+                "content": content,
+                "timestamp": timestamp,
+            }
+        return None
+
+    def _reasoning_text(self, msg: dict[str, Any]) -> str:
+        if msg.get("reasoning"):
+            return _history_text(msg.get("reasoning"))
+        if msg.get("reasoning_details"):
+            return _pretty_json(msg.get("reasoning_details"))
+        if msg.get("codex_reasoning_items"):
+            return _pretty_json(msg.get("codex_reasoning_items"))
+        return ""
+
+    def _trace_id(
+        self,
+        msg: dict[str, Any],
+        kind: str,
+        index: int,
+        detail: Optional[dict[str, Any]] = None,
+    ) -> str:
+        base = str(
+            (detail or {}).get("id")
+            or msg.get("tool_call_id")
+            or msg.get("message_id")
+            or msg.get("id")
+            or msg.get("timestamp")
+            or len(str(msg))
+        )
+        return f"{kind}-{base}-{index}"
+
+    def _tool_call_name(self, call: dict[str, Any]) -> str:
+        function = call.get("function")
+        if isinstance(function, dict):
+            name = function.get("name")
+            if name:
+                return str(name)
+        return str(call.get("name") or call.get("tool_name") or call.get("type") or "tool")
 
     def _handle_pairs_list(self, frame: dict[str, Any]) -> None:
         pairs = frame.get("pairs")
