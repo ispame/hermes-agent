@@ -28,6 +28,16 @@ class FakeWebSocket:
         self.closed = True
 
 
+async def _wait_for(predicate, timeout=1.0):
+    started = asyncio.get_running_loop().time()
+    while True:
+        if predicate():
+            return
+        if asyncio.get_running_loop().time() - started > timeout:
+            raise AssertionError("timed out waiting for condition")
+        await asyncio.sleep(0.01)
+
+
 def _make_adapter(extra=None):
     cfg_extra = {
         "gateway_url": "wss://router.example/ws",
@@ -131,6 +141,114 @@ async def test_command_message_uses_command_type():
 
     event = adapter.handle_message.await_args.args[0]
     assert event.message_type == MessageType.COMMAND
+
+
+@pytest.mark.asyncio
+async def test_idea_recording_runs_background_report_worker_and_emits_artifact():
+    adapter = _make_adapter()
+    adapter.handle_message = AsyncMock()
+    report = "\n".join([
+        "# 灵感研究报告",
+        "",
+        "## 摘要",
+        "这段灵感要把录音导出从浅层摘要升级为后台研究型报告。",
+        "",
+        "## 问题/机会",
+        "普通对话回复会压缩输出，无法稳定生成可导出的 Markdown artifact。",
+        "",
+        "## 核心洞察",
+        "报告工作应该与即时聊天回复分离，由后台 worker 产出完整报告。",
+        "",
+        "## 方案",
+        "先发送处理中状态，再让后台 Agent 输出 Markdown，最后由 BosonRelay 生成 artifact 事件。",
+        "",
+        "## 风险",
+        "后台任务失败时要发送 error 事件，避免录音一直显示处理中。",
+        "",
+        "## 行动项",
+        "实现 Hermes 和 OpenClaw 的 idea report worker，并保留其他录音类型的原有路径。",
+        "",
+        "报告还需要补充背景、约束、推理过程、落地步骤和验收标准，确保导出文件可直接阅读。",
+    ])
+    handler = AsyncMock(return_value=report)
+    adapter.set_message_handler(handler)
+
+    await adapter._handle_frame({
+        "type": "message",
+        "account_id": "acct_idea",
+        "backend_id": "bk_test",
+        "message_id": "msg_idea",
+        "client_message_id": "cm_idea",
+        "content": "请生成研究型灵感报告\n\n录音文本：\n导出的报告太浅，需要后台 Agent 产出完整报告。",
+        "content_type": "text",
+        "asr": {
+            "intent": "recording",
+            "recording_id": "recording_idea",
+            "recording_type": "idea",
+            "source": "phone",
+            "agent_prompt": "请生成研究型灵感报告",
+        },
+    })
+
+    adapter.handle_message.assert_not_awaited()
+    await _wait_for(lambda: any(frame["type"] == "recording_event" and frame["kind"] == "artifact" for frame in adapter._ws.sent))
+    handler.assert_awaited_once()
+    assert "研究型灵感报告" in handler.await_args.args[0].text
+    assert "导出的报告太浅" in handler.await_args.args[0].text
+
+    events = [frame for frame in adapter._ws.sent if frame["type"] == "recording_event"]
+    assert events[0]["kind"] == "status"
+    assert events[0]["title"] == "研究型报告生成中"
+    assert events[0]["status"] == "running"
+    assert events[0]["data"]["report_type"] == "idea_research"
+    assert events[0]["data"]["worker"] == "hermes"
+    artifact = next(frame for frame in events if frame["kind"] == "artifact")
+    assert artifact["title"] == "灵感研究报告"
+    assert artifact["content"] == "idea-report-recording_idea.md"
+    assert artifact["status"] == "completed"
+    assert artifact["data"]["quality_pass"] is True
+    assert artifact["data"]["artifact"]["filename"] == "idea-report-recording_idea.md"
+    assert artifact["data"]["artifact"]["content"] == report
+    reply = next(frame for frame in events if frame["kind"] == "agent_reply")
+    assert reply["title"] == "研究型报告已完成"
+    message = adapter._ws.sent[-1]
+    assert message["type"] == "message"
+    assert "研究型报告已完成" in message["content"]
+    assert "## 核心洞察" not in message["content"]
+
+
+@pytest.mark.asyncio
+async def test_idea_recording_report_worker_failure_emits_error_without_dispatching_regular_message():
+    adapter = _make_adapter()
+    adapter.handle_message = AsyncMock()
+    handler = AsyncMock(side_effect=RuntimeError("provider unavailable"))
+    adapter.set_message_handler(handler)
+
+    await adapter._handle_frame({
+        "type": "message",
+        "account_id": "acct_idea",
+        "backend_id": "bk_test",
+        "message_id": "msg_idea_error",
+        "client_message_id": "cm_idea_error",
+        "content": "请生成研究型灵感报告\n\n录音文本：\n导出的报告太浅。",
+        "content_type": "text",
+        "asr": {
+            "intent": "recording",
+            "recording_id": "recording_idea_error",
+            "recording_type": "idea",
+            "source": "phone",
+            "agent_prompt": "请生成研究型灵感报告",
+        },
+    })
+
+    adapter.handle_message.assert_not_awaited()
+    await _wait_for(lambda: any(frame["type"] == "recording_event" and frame["kind"] == "error" for frame in adapter._ws.sent))
+    error = next(frame for frame in adapter._ws.sent if frame["type"] == "recording_event" and frame["kind"] == "error")
+    assert error["title"] == "研究型报告生成失败"
+    assert error["status"] == "failed"
+    assert "provider unavailable" in error["content"]
+    assert error["data"]["report_type"] == "idea_research"
+    assert error["data"]["worker"] == "hermes"
 
 
 @pytest.mark.asyncio
@@ -259,6 +377,65 @@ async def test_recording_reply_emits_events_and_strips_structured_blocks():
     message = adapter._ws.sent[-1]
     assert message["type"] == "message"
     assert message["content"] == "会议纪要已经整理完成。"
+    assert "boson-recording-event" not in message["content"]
+
+
+@pytest.mark.asyncio
+async def test_recording_reply_parses_legacy_malformed_event_blocks():
+    adapter = _make_adapter()
+    adapter.handle_message = AsyncMock()
+
+    await adapter._handle_frame({
+        "type": "message",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "message_id": "msg_recording",
+        "client_message_id": "cm_recording",
+        "content": "请整理会议\n\n录音文本：\n今天讨论了索引架构",
+        "content_type": "text",
+        "asr": {
+            "intent": "recording",
+            "recording_id": "recording_1",
+            "recording_type": "meeting",
+            "source": "phone",
+        },
+    })
+
+    reply = "\n".join([
+        "# 会议纪要",
+        "",
+        "## 会议核心结论",
+        "索引架构需要对 LLM 更友好。",
+        "",
+        "```boson-recording-event",
+        "{\"kind\":\"subtask\",\"title\":\"调研 Loose Index / 轻量化索引技术方案\",\"content\":\"搜集轻量化索引方案、开源项目、技术论文，输出调研报告\",\"status\":\"pending\",\"data\":{\"owner\":\"agent\",\"next_action\":\"开始调研并补充文档\"}}",
+        "{\"boson-recording-event\":{\"kind\":\"subtask\",\"title\":\"调研 LLM-Friendly 索引设计\",\"content\":\"了解业界如何在索引层面优化大模型检索效果\",\"status\":\"pending\",\"data\":{\"owner\":\"agent\"}}}",
+        "{\"boson-recording-event\":{\"kind\":\"subtask\",\"title\":\"Lucene vs 新方案技术对比\",\"content\":\"输出技术对比报告\",\"status\":\"pending\",\"data\":{\"owner\":\"agent\"}}}",
+        "{\"boson-recording-event\":{\"kind\":\"subtask\",\"title\":\"补充业务背景信息\",\"content\":\"需要用户确认：业务场景、数据规模、查询场景\",\"status\":\"pending\",\"data\":{\"owner\":\"user\",\"needs_user_input\":true}}}",
+        "{\"boson-recording-event\":{\"kind\":\"artifact\",\"data\":{\"artifact\":{\"filename\":\"meeting.md\",\"mime_type\":\"text/markdown\",\"encoding\":\"utf8\",\"content\":\"# 会议纪要\\n\\n索引架构需要对 LLM 更友好。\"}}}}",
+        "```",
+    ])
+
+    result = await adapter.send("acct_1", reply)
+
+    assert result.success is True
+    events = [frame for frame in adapter._ws.sent if frame["type"] == "recording_event"]
+    subtask_titles = [frame["title"] for frame in events if frame["kind"] == "subtask"]
+    assert subtask_titles == [
+        "调研 Loose Index / 轻量化索引技术方案",
+        "调研 LLM-Friendly 索引设计",
+        "Lucene vs 新方案技术对比",
+        "补充业务背景信息",
+    ]
+    assert events[0]["data"]["owner"] == "agent"
+    user_task = next(frame for frame in events if frame["title"] == "补充业务背景信息")
+    assert user_task["data"] == {"owner": "user", "needs_user_input": True}
+    artifact = next(frame for frame in events if frame["kind"] == "artifact")
+    assert artifact["title"] == "meeting.md"
+    assert artifact["content"] == "meeting.md"
+    assert artifact["data"]["artifact"]["filename"] == "meeting.md"
+    message = adapter._ws.sent[-1]
+    assert message["type"] == "message"
     assert "boson-recording-event" not in message["content"]
 
 

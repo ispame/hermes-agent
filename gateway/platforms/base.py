@@ -165,6 +165,13 @@ def resolve_proxy_url(platform_env_var: str | None = None) -> str | None:
         value = (os.environ.get(key) or "").strip()
         if value:
             return value
+    disable_system_proxy = (
+        os.environ.get("HERMES_DISABLE_SYSTEM_PROXY")
+        or os.environ.get("GATEWAY_DISABLE_SYSTEM_PROXY")
+        or ""
+    ).strip().lower()
+    if disable_system_proxy in {"1", "true", "yes", "on"}:
+        return None
     return _detect_macos_system_proxy()
 
 

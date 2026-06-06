@@ -275,6 +275,13 @@ class RecordingReplyParseResult:
     events: list[dict[str, Any]]
 
 
+@dataclass(frozen=True)
+class IdeaResearchReportQuality:
+    passed: bool
+    missing_sections: list[str]
+    char_count: int
+
+
 _RECORDING_EVENT_BLOCK_RE = re.compile(
     r"```boson-recording-event\s*([\s\S]*?)```",
     re.MULTILINE,
@@ -295,11 +302,16 @@ def _recording_correlation_from_frame(frame: dict[str, Any]) -> Optional[Recordi
 def _normalize_recording_event(value: Any) -> Optional[dict[str, Any]]:
     if not isinstance(value, dict):
         return None
-    title = str(value.get("title") or "").strip()
-    content = str(value.get("content") or "").strip()
-    if not title and not content:
+    data = value.get("data")
+    artifact = data.get("artifact") if isinstance(data, dict) else None
+    artifact_filename = ""
+    if isinstance(artifact, dict):
+        artifact_filename = str(artifact.get("filename") or "").strip()
+    title = str(value.get("title") or artifact_filename or "").strip()
+    content = str(value.get("content") or artifact_filename or "").strip()
+    if not title and not content and not artifact:
         return None
-    kind = str(value.get("kind") or "subtask").strip() or "subtask"
+    kind = str(value.get("kind") or ("artifact" if artifact else "subtask")).strip() or "subtask"
     event: dict[str, Any] = {
         "kind": kind,
         "title": title or "录音子任务",
@@ -308,22 +320,48 @@ def _normalize_recording_event(value: Any) -> Optional[dict[str, Any]]:
     status = str(value.get("status") or "").strip()
     if status:
         event["status"] = status
-    data = value.get("data")
     if isinstance(data, dict):
         event["data"] = data
     return event
+
+
+def _recording_event_values_from_parsed(value: Any) -> list[Any]:
+    if isinstance(value, list):
+        values: list[Any] = []
+        for item in value:
+            values.extend(_recording_event_values_from_parsed(item))
+        return values
+    if isinstance(value, dict) and "boson-recording-event" in value:
+        return _recording_event_values_from_parsed(value["boson-recording-event"])
+    return [value]
+
+
+def _parse_recording_event_block_body(raw_body: str) -> list[Any]:
+    body = raw_body.strip()
+    if not body:
+        return []
+    try:
+        return _recording_event_values_from_parsed(json.loads(body))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        values: list[Any] = []
+        for line in body.splitlines():
+            candidate = line.strip()
+            if not candidate:
+                continue
+            try:
+                values.extend(_recording_event_values_from_parsed(json.loads(candidate)))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return []
+        return values
 
 
 def _extract_recording_events_from_reply(text: str) -> RecordingReplyParseResult:
     events: list[dict[str, Any]] = []
 
     def replace_block(match: re.Match[str]) -> str:
-        raw_body = match.group(1).strip()
-        try:
-            parsed = json.loads(raw_body)
-        except (TypeError, ValueError, json.JSONDecodeError):
+        values = _parse_recording_event_block_body(match.group(1))
+        if not values:
             return match.group(0)
-        values = parsed if isinstance(parsed, list) else [parsed]
         for value in values:
             event = _normalize_recording_event(value)
             if event:
@@ -332,6 +370,123 @@ def _extract_recording_events_from_reply(text: str) -> RecordingReplyParseResult
 
     display_text = _RECORDING_EVENT_BLOCK_RE.sub(replace_block, text).strip()
     return RecordingReplyParseResult(display_text=display_text, events=events)
+
+
+def _is_idea_recording(correlation: Optional[RecordingCorrelation]) -> bool:
+    return correlation is not None and correlation.recording_type == "idea"
+
+
+def _recording_transcript_from_content(content: str) -> str:
+    marker = "录音文本："
+    if marker in content:
+        return content.split(marker, 1)[1].strip()
+    return content.strip()
+
+
+def _build_idea_research_report_prompt(
+    *,
+    transcript: str,
+    agent_prompt: str = "",
+    recording_id: Optional[str] = None,
+    source: str = "",
+) -> str:
+    parts = [
+        "你是一个后台 Agent，正在为 BosonRelay 的“灵感记录”生成研究型灵感报告。",
+        "任务目标：基于录音转写，输出一份完整、高质量、可直接导出的 Markdown 研究报告。",
+        "只输出 Markdown 报告正文；不要输出 boson-recording-event 事件块，不要解释协议，不要输出聊天式寒暄。",
+        "",
+        "报告必须使用以下结构：",
+        "# 灵感研究报告",
+        "## 摘要",
+        "## 问题/机会",
+        "## 核心洞察",
+        "## 方案",
+        "## 风险",
+        "## 行动项",
+        "",
+        "写作要求：",
+        "- 不只总结原文，要补充推理、背景、约束、可行路径和取舍。",
+        "- 对不确定信息写明假设，并基于合理假设继续推进。",
+        "- 行动项要可执行，区分 Agent 可做和需要用户确认的事项。",
+        "- 如果录音信息很少，也要把潜在问题、机会、下一步验证方案写清楚。",
+    ]
+    if agent_prompt.strip():
+        parts.extend(["", f"原始录音 Prompt：\n{agent_prompt.strip()}"])
+    if recording_id:
+        parts.append(f"Recording ID：{recording_id}")
+    if source.strip():
+        parts.append(f"录音来源：{source.strip()}")
+    parts.extend(["", f"录音文本：\n{transcript}"])
+    return "\n".join(parts)
+
+
+def _build_idea_research_report_rewrite_prompt(
+    *,
+    original_prompt: str,
+    previous_report: str,
+    quality: IdeaResearchReportQuality,
+) -> str:
+    missing = "、".join(quality.missing_sections) if quality.missing_sections else "无"
+    return "\n".join([
+        original_prompt,
+        "",
+        "上一次报告没有达到质量门槛，请重写并扩展。",
+        f"缺失章节：{missing}",
+        f"当前有效字符数：{quality.char_count}",
+        "请补足分析深度、推理、方案、风险和行动项，只输出改写后的完整 Markdown 报告。",
+        "",
+        "上一次报告：",
+        previous_report,
+    ])
+
+
+def _stripped_markdown_length(markdown: str) -> int:
+    without_code = re.sub(r"```[\s\S]*?```", "", markdown)
+    compact = re.sub(r"[#*_`>\-\[\]()]|\d+\.", "", without_code)
+    compact = re.sub(r"\s+", "", compact)
+    return len(compact)
+
+
+def _assess_idea_research_report(markdown: str, transcript: str) -> IdeaResearchReportQuality:
+    required_sections = ["摘要", "问题/机会", "核心洞察", "方案", "风险", "行动项"]
+    missing = [
+        section for section in required_sections
+        if not re.search(rf"(^|\n)#{{1,3}}\s*{re.escape(section)}", markdown)
+    ]
+    char_count = _stripped_markdown_length(markdown)
+    min_chars = 1200 if len(transcript.strip()) >= 1000 else 260
+    return IdeaResearchReportQuality(
+        passed="# 灵感研究报告" in markdown and not missing and char_count >= min_chars,
+        missing_sections=missing,
+        char_count=char_count,
+    )
+
+
+def _idea_report_filename(correlation: Optional[RecordingCorrelation]) -> str:
+    raw_id = (
+        (correlation.recording_id if correlation else None)
+        or (correlation.client_message_id if correlation else None)
+        or f"report-{int(time.time() * 1000)}"
+    )
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw_id).strip("-") or "recording"
+    return f"idea-report-{safe}.md"
+
+
+def _summarize_idea_research_report(markdown: str) -> str:
+    match = re.search(r"(^|\n)##\s*摘要\s*\n([\s\S]*?)(?=\n##\s+|\s*$)", markdown)
+    source = match.group(2) if match else markdown
+    lines = []
+    for raw_line in re.sub(r"```[\s\S]*?```", "", source).splitlines():
+        line = re.sub(r"^#+\s*", "", raw_line).strip()
+        line = re.sub(r"^[-*]\s*", "", line).strip()
+        if line:
+            lines.append(line)
+        if len(lines) >= 4:
+            break
+    compact = "\n".join(lines).strip()
+    if len(compact) > 700:
+        compact = compact[:700] + "..."
+    return f"研究型报告已完成。\n\n{compact}".strip()
 
 
 @dataclass(frozen=True)
@@ -846,6 +1001,156 @@ class BosonRelayAdapter(BasePlatformAdapter):
         if account_id:
             logger.info("[BosonRelay] Account session inactive: %s", account_id)
 
+    def _start_recording_report_task(
+        self,
+        *,
+        account_id: str,
+        content: str,
+        correlation: RecordingCorrelation,
+        source: Any,
+        frame: dict[str, Any],
+    ) -> None:
+        task = asyncio.create_task(
+            self._run_recording_report_task(
+                account_id=account_id,
+                content=content,
+                correlation=correlation,
+                source=source,
+                frame=frame,
+            )
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _run_recording_report_task(
+        self,
+        *,
+        account_id: str,
+        content: str,
+        correlation: RecordingCorrelation,
+        source: Any,
+        frame: dict[str, Any],
+    ) -> None:
+        report_job_id = f"idea-report-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+        report_data = {
+            "report_job_id": report_job_id,
+            "report_type": "idea_research",
+            "worker": "hermes",
+        }
+        await self._send_recording_event(account_id, correlation, {
+            "kind": "status",
+            "title": "研究型报告生成中",
+            "content": "后台 Agent 正在生成完整 Markdown 研究报告。",
+            "status": "running",
+            "data": report_data,
+        })
+
+        try:
+            if self._message_handler is None:
+                raise RuntimeError("Hermes message handler is not configured")
+            asr = frame.get("asr") if isinstance(frame.get("asr"), dict) else {}
+            transcript = _recording_transcript_from_content(content)
+            prompt = _build_idea_research_report_prompt(
+                transcript=transcript,
+                agent_prompt=str(asr.get("agent_prompt") or ""),
+                recording_id=correlation.recording_id,
+                source=str(asr.get("source") or ""),
+            )
+            report_event = MessageEvent(
+                text=prompt,
+                message_type=MessageType.TEXT,
+                source=source,
+                raw_message={
+                    **frame,
+                    "type": "recording_report_request",
+                    "report_job_id": report_job_id,
+                    "report_type": "idea_research",
+                },
+                message_id=f"{correlation.client_message_id or frame.get('message_id') or report_job_id}:report",
+                timestamp=datetime.now(),
+            )
+            report = str(await self._message_handler(report_event) or "").strip()
+            quality = _assess_idea_research_report(report, transcript)
+            if not quality.passed:
+                rewrite_event = MessageEvent(
+                    text=_build_idea_research_report_rewrite_prompt(
+                        original_prompt=prompt,
+                        previous_report=report,
+                        quality=quality,
+                    ),
+                    message_type=MessageType.TEXT,
+                    source=source,
+                    raw_message={
+                        **frame,
+                        "type": "recording_report_rewrite_request",
+                        "report_job_id": report_job_id,
+                        "report_type": "idea_research",
+                    },
+                    message_id=f"{correlation.client_message_id or frame.get('message_id') or report_job_id}:rewrite",
+                    timestamp=datetime.now(),
+                )
+                rewritten = str(await self._message_handler(rewrite_event) or "").strip()
+                if rewritten:
+                    report = rewritten
+                    quality = _assess_idea_research_report(report, transcript)
+            if not report:
+                raise RuntimeError("report worker returned empty Markdown")
+
+            filename = _idea_report_filename(correlation)
+            await self._send_recording_event(account_id, correlation, {
+                "kind": "artifact",
+                "title": "灵感研究报告",
+                "content": filename,
+                "status": "completed",
+                "data": {
+                    **report_data,
+                    "quality_pass": quality.passed,
+                    "missing_sections": quality.missing_sections,
+                    "char_count": quality.char_count,
+                    "artifact": {
+                        "filename": filename,
+                        "mime_type": "text/markdown",
+                        "encoding": "utf8",
+                        "content": report,
+                    },
+                },
+            })
+            summary = _summarize_idea_research_report(report)
+            await self._send_recording_event(account_id, correlation, {
+                "kind": "agent_reply",
+                "title": "研究型报告已完成",
+                "content": summary,
+                "status": "completed",
+                "data": {
+                    **report_data,
+                    "quality_pass": quality.passed,
+                },
+            })
+            await self._send_text_message(account_id, summary)
+        except Exception as exc:
+            message = str(exc)
+            logger.exception("[BosonRelay] Idea research report worker failed")
+            await self._send_recording_event(account_id, correlation, {
+                "kind": "error",
+                "title": "研究型报告生成失败",
+                "content": message,
+                "status": "failed",
+                "data": report_data,
+            })
+
+    async def _send_text_message(self, account_id: str, content: str) -> None:
+        message_id = f"hermes-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+        await self._send_json({
+            "type": "message",
+            "account_id": account_id,
+            "backend_id": self._backend_id or "",
+            "message_id": message_id,
+            "content": content,
+            "content_type": "text",
+            "timestamp": _utc_timestamp(),
+            "client_message_id": message_id,
+        })
+
     async def _handle_message_frame(self, frame: dict[str, Any]) -> None:
         message_id = str(frame.get("message_id") or frame.get("seq") or "").strip()
         if message_id:
@@ -887,6 +1192,16 @@ class BosonRelayAdapter(BasePlatformAdapter):
             or frame.get("timestamp")
             or ""
         ) or None
+
+        if _is_idea_recording(recording_correlation):
+            self._start_recording_report_task(
+                account_id=account_id,
+                content=content,
+                correlation=recording_correlation,
+                source=source,
+                frame=frame,
+            )
+            return
 
         event = MessageEvent(
             text=content,

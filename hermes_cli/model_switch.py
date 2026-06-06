@@ -855,8 +855,27 @@ def list_authenticated_providers(
         if not has_creds:
             continue
 
-        # Use curated list, falling back to models.dev if no curated list
+        # Use curated list, falling back to models.dev if no curated list.
+        # If the user defined a ``providers.<hermes_id>:`` entry in config.yaml
+        # with a ``models:`` list, prefer that — user config reflects what the
+        # user's endpoint actually serves, while the built-in curated list may
+        # be stale (e.g. minimax-cn built-in still lists M2.x but the user is
+        # running M3 / M2.7-highspeed).  This keeps Section 3 from being
+        # needed for the common "I overrode the model list" case and avoids
+        # the user_config being silently dropped due to the seen_slugs guard.
         model_ids = curated.get(hermes_id, [])
+        user_override_models: list[str] = []
+        if user_providers and isinstance(user_providers, dict):
+            _user_ep = user_providers.get(hermes_id)
+            if isinstance(_user_ep, dict):
+                _user_models = _user_ep.get("models", [])
+                if isinstance(_user_models, dict):
+                    user_override_models = [m for m in _user_models if m]
+                elif isinstance(_user_models, list):
+                    user_override_models = [m for m in _user_models if isinstance(m, str) and m]
+        is_user_override = bool(user_override_models)
+        if is_user_override:
+            model_ids = list(user_override_models)
         total = len(model_ids)
         top = model_ids[:max_models]
 
@@ -868,10 +887,10 @@ def list_authenticated_providers(
             "slug": slug,
             "name": display_name,
             "is_current": slug == current_provider or mdev_id == current_provider,
-            "is_user_defined": False,
+            "is_user_defined": is_user_override,
             "models": top,
             "total_models": total,
-            "source": "built-in",
+            "source": "user-config" if is_user_override else "built-in",
         })
         seen_slugs.add(slug.lower())
         seen_mdev_ids.add(mdev_id)
