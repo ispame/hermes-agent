@@ -1,9 +1,12 @@
+import base64
 import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig, _apply_env_overrides
 from gateway.platforms.base import MessageType
@@ -50,6 +53,12 @@ def _make_adapter(extra=None):
     adapter._ws = FakeWebSocket()
     adapter._backend_id = "bk_test"
     return adapter
+
+
+def _load_ed25519_public_key(public_key_b64: str):
+    public_key = serialization.load_der_public_key(base64.b64decode(public_key_b64))
+    assert isinstance(public_key, ed25519.Ed25519PublicKey)
+    return public_key
 
 
 @pytest.mark.asyncio
@@ -737,19 +746,50 @@ async def test_approval_history_request_returns_empty_supported_response():
     }
 
 
-def test_register_frame_uses_router_v2_backend_register():
+def test_register_frame_uses_router_v2_backend_register(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "gateway.platforms.bosonrelay._state_path",
+        lambda: tmp_path / STATE_FILE_NAME,
+    )
     adapter = _make_adapter({"backend_id": "bk_configured", "resume_id": "resume_1"})
     adapter._backend_id = "bk_configured"
     adapter._token = "tok"
     adapter._resume_id = "resume_1"
 
-    assert adapter._register_frame() == {
+    frame = adapter._register_frame()
+
+    assert {
+        key: frame[key]
+        for key in ("type", "backend_id", "backend_label", "backend_token", "resume_id")
+    } == {
         "type": "backend_register",
         "backend_id": "bk_configured",
         "backend_label": "Test Relay",
         "backend_token": "tok",
         "resume_id": "resume_1",
     }
+    _load_ed25519_public_key(frame["publicKey"])
+    assert adapter._register_frame()["publicKey"] == frame["publicKey"]
+
+
+@pytest.mark.asyncio
+async def test_challenge_frame_sends_signed_nonce_response(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "gateway.platforms.bosonrelay._state_path",
+        lambda: tmp_path / STATE_FILE_NAME,
+    )
+    adapter = _make_adapter({"backend_id": "bk_configured", "resume_id": "resume_1"})
+    adapter._backend_id = "bk_configured"
+    public_key = _load_ed25519_public_key(adapter._register_frame()["publicKey"])
+    nonce_bytes = b"router-issued-nonce"
+    nonce = base64.b64encode(nonce_bytes).decode("ascii")
+
+    await adapter._handle_frame({"type": "challenge", "nonce": nonce, "ts": 123})
+
+    response = adapter._ws.sent[-1]
+    assert response["type"] == "challenge_response"
+    assert response["nonce"] == nonce
+    public_key.verify(base64.b64decode(response["signature"]), nonce_bytes)
 
 
 @pytest.mark.asyncio

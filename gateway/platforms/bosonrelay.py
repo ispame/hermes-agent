@@ -7,6 +7,8 @@ OpenClaw Remote app. Router V2 supports account-scoped text DMs only.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import logging
 import os
@@ -27,6 +29,9 @@ try:
     import qrcode
 except ImportError:  # pragma: no cover - optional QR rendering
     qrcode = None  # type: ignore[assignment]
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 
 try:
     from cron.jobs import (
@@ -83,6 +88,7 @@ DEFAULT_RECONNECT_INTERVAL = 5.0
 DEFAULT_HISTORY_LIMIT = 30
 MAX_HISTORY_LIMIT = 100
 STATE_FILE_NAME = "bosonrelay_state.json"
+STATE_PRIVATE_KEY_NAME = "ed25519_private_key_pem"
 UNSUPPORTED_MEDIA_TEXT = (
     "BosonRelay for Hermes currently supports text messages only. "
     "Audio, images, files, and other media are not supported yet."
@@ -137,8 +143,42 @@ def _save_state(state: dict[str, Any]) -> None:
         path = _state_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        path.chmod(0o600)
     except Exception:
         logger.debug("[BosonRelay] Failed to write state file", exc_info=True)
+
+
+def _load_or_create_private_key() -> ed25519.Ed25519PrivateKey:
+    state = _load_state()
+    persisted = str(state.get(STATE_PRIVATE_KEY_NAME) or "").strip()
+    if persisted:
+        try:
+            loaded = serialization.load_pem_private_key(
+                persisted.encode("utf-8"),
+                password=None,
+            )
+            if isinstance(loaded, ed25519.Ed25519PrivateKey):
+                return loaded
+            logger.warning("[BosonRelay] Ignoring non-Ed25519 persisted identity key")
+        except Exception:
+            logger.warning("[BosonRelay] Failed to load persisted identity key", exc_info=True)
+
+    private_key = ed25519.Ed25519PrivateKey.generate()
+    state[STATE_PRIVATE_KEY_NAME] = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    _save_state(state)
+    return private_key
+
+
+def _public_key_b64(private_key: ed25519.Ed25519PrivateKey) -> str:
+    public_der = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return base64.b64encode(public_der).decode("ascii")
 
 
 def _resolve_resume_id(configured_resume_id: Any) -> str:
@@ -581,6 +621,7 @@ class BosonRelayAdapter(BasePlatformAdapter):
         self._want_connection = False
         self._ever_connected = False
         self._send_lock = asyncio.Lock()
+        self._identity_key: Optional[ed25519.Ed25519PrivateKey] = None
 
     @property
     def backend_id(self) -> Optional[str]:
@@ -771,12 +812,18 @@ class BosonRelayAdapter(BasePlatformAdapter):
             "type": "backend_register",
             "backend_id": self._backend_id or self.settings.backend_id,
             "backend_label": self.settings.label,
+            "publicKey": _public_key_b64(self._get_identity_key()),
         }
         if self._token:
             frame["backend_token"] = self._token
         if self._resume_id:
             frame["resume_id"] = self._resume_id
         return frame
+
+    def _get_identity_key(self) -> ed25519.Ed25519PrivateKey:
+        if self._identity_key is None:
+            self._identity_key = _load_or_create_private_key()
+        return self._identity_key
 
     async def _reader_loop(self) -> None:
         try:
@@ -873,6 +920,8 @@ class BosonRelayAdapter(BasePlatformAdapter):
 
         if frame_type in ("backend_registered", "registered"):
             await self._handle_registered(frame)
+        elif frame_type == "challenge":
+            await self._handle_challenge(frame)
         elif frame_type == "pair_request":
             await self._handle_pair_request(frame)
         elif frame_type in ("account_session_active", "device_connected"):
@@ -923,6 +972,23 @@ class BosonRelayAdapter(BasePlatformAdapter):
             )
         else:
             logger.debug("[BosonRelay] Ignoring frame type %s", frame_type)
+
+    async def _handle_challenge(self, frame: dict[str, Any]) -> None:
+        nonce_b64 = str(frame.get("nonce") or "").strip()
+        if not nonce_b64:
+            logger.warning("[BosonRelay] Router challenge missing nonce")
+            return
+        try:
+            nonce = base64.b64decode(nonce_b64, validate=True)
+        except (binascii.Error, ValueError):
+            logger.warning("[BosonRelay] Router challenge nonce is not valid base64")
+            return
+        signature = self._get_identity_key().sign(nonce)
+        await self._send_json({
+            "type": "challenge_response",
+            "nonce": nonce_b64,
+            "signature": base64.b64encode(signature).decode("ascii"),
+        })
 
     async def _handle_registered(self, frame: dict[str, Any]) -> None:
         if frame.get("success") is False:
