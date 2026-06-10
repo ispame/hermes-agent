@@ -13,8 +13,10 @@ from gateway.platforms.base import MessageType
 from gateway.platforms.bosonrelay import (
     BosonRelayAdapter,
     DEFAULT_GATEWAY_URL,
+    RecordingCorrelation,
     STATE_FILE_NAME,
     UNSUPPORTED_MEDIA_TEXT,
+    _build_recording_task_prompt,
 )
 from gateway.session import SessionSource, build_session_key
 
@@ -59,6 +61,167 @@ def _load_ed25519_public_key(public_key_b64: str):
     public_key = serialization.load_der_public_key(base64.b64decode(public_key_b64))
     assert isinstance(public_key, ed25519.Ed25519PublicKey)
     return public_key
+
+
+def test_register_frame_advertises_recording_execution_capability():
+    adapter = _make_adapter()
+    assert adapter._register_frame()["capabilities"] == {
+        "recording_execution_v1": True,
+    }
+
+
+def test_recording_execution_summary_prompt_uses_router_snapshot():
+    prompt = _build_recording_task_prompt({
+        "task": {
+            "task_id": "__boson_workflow_summary__",
+            "system_kind": "summary",
+            "title": "生成最终执行汇总",
+        },
+        "workflow_context": {
+            "title": "Meeting execution",
+            "tasks": [{
+                "task_id": "write-notes",
+                "title": "Write notes",
+                "status": "succeeded",
+                "attempt": 1,
+                "result_summary": "Created notes",
+                "evidence": [{"type": "file", "description": "notes"}],
+                "artifacts": [{"filename": "meeting.md"}],
+            }],
+        },
+    })
+
+    assert "Created notes" in prompt
+    assert "meeting.md" in prompt
+    assert "不得执行新的外部操作" in prompt
+
+
+@pytest.mark.asyncio
+async def test_recording_execution_rejected_plan_emits_error_event():
+    adapter = _make_adapter()
+    adapter._recording_plan_correlations["workflow-1"] = (
+        "acct_1",
+        RecordingCorrelation(
+            recording_id="recording-1",
+            client_message_id="client-1",
+            recording_type="meeting",
+        ),
+    )
+
+    await adapter._handle_frame({
+        "type": "recording_plan_ack",
+        "workflow_id": "workflow-1",
+        "recording_id": "recording-1",
+        "accepted": False,
+        "error_code": "INVALID_PLAN",
+        "error": "Task graph is invalid",
+    })
+
+    event = adapter._ws.sent[-1]
+    assert event["type"] == "recording_event"
+    assert event["kind"] == "error"
+    assert "Task graph is invalid" in event["content"]
+
+
+@pytest.mark.asyncio
+async def test_recording_execution_plans_and_runs_isolated_tasks():
+    adapter = _make_adapter()
+    planner = {
+        "title": "Meeting execution",
+        "tasks": [{
+            "task_id": "write-notes",
+            "title": "Write notes",
+            "prompt": "Create meeting notes",
+            "depends_on": [],
+            "completion_criteria": ["Markdown exists"],
+            "risk": "normal",
+            "replay_safety": "safe",
+        }],
+    }
+    task_output = {
+        "summary": "Created notes",
+        "evidence": [{
+            "type": "file",
+            "description": "Meeting notes",
+            "path": "/tmp/meeting.md",
+            "sha256": "abc123",
+        }],
+        "artifacts": [{
+            "filename": "meeting.md",
+            "mime_type": "text/markdown",
+            "backend_path": "/tmp/meeting.md",
+            "sha256": "abc123",
+        }],
+    }
+    isolated = AsyncMock(side_effect=[
+        {"final_response": json.dumps(planner)},
+        {"final_response": json.dumps(task_output)},
+    ])
+    adapter.set_isolated_task_handler(isolated)
+    await adapter._handle_registered({
+        "type": "backend_registered",
+        "success": True,
+        "backend_id": "bk_test",
+        "capabilities": {"recording_execution_v1": True},
+    })
+
+    await adapter._handle_frame({
+        "type": "message",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "message_id": "msg_1",
+        "client_message_id": "client_1",
+        "content": "讨论发布计划",
+        "content_type": "text",
+        "timestamp": "2026-06-10T00:00:00Z",
+        "asr": {
+            "mode": "router",
+            "intent": "recording",
+            "recording_id": "recording-1",
+            "recording_type": "meeting",
+        },
+    })
+    await _wait_for(lambda: any(
+        frame.get("type") == "recording_plan_submit"
+        for frame in adapter._ws.sent
+    ))
+    plan_frame = next(
+        frame for frame in adapter._ws.sent
+        if frame.get("type") == "recording_plan_submit"
+    )
+
+    await adapter._handle_frame({
+        "type": "recording_task_dispatch",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "recording_id": "recording-1",
+        "workflow_id": plan_frame["workflow_id"],
+        "idempotency_key": f'{plan_frame["workflow_id"]}:write-notes:1',
+        "heartbeat_interval_ms": 30_000,
+        "timestamp": "2026-06-10T00:00:01Z",
+        "task": {
+            **planner["tasks"][0],
+            "workflow_id": plan_frame["workflow_id"],
+            "status": "running",
+            "attempt": 1,
+            "max_attempts": 3,
+            "evidence": [],
+            "artifacts": [],
+            "created_at": "2026-06-10T00:00:01Z",
+            "updated_at": "2026-06-10T00:00:01Z",
+        },
+    })
+    await _wait_for(lambda: any(
+        frame.get("type") == "recording_task_result"
+        for frame in adapter._ws.sent
+    ))
+    result = next(
+        frame for frame in adapter._ws.sent
+        if frame.get("type") == "recording_task_result"
+    )
+    assert result["status"] == "succeeded"
+    assert result["evidence"][0]["path"] == "/tmp/meeting.md"
+    assert isolated.await_count == 2
 
 
 @pytest.mark.asyncio

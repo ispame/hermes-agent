@@ -423,6 +423,174 @@ def _recording_transcript_from_content(content: str) -> str:
     return content.strip()
 
 
+def _parse_json_object(text: str) -> Optional[dict[str, Any]]:
+    candidate = text.strip()
+    candidate = re.sub(r"^```(?:json)?\s*", "", candidate, flags=re.IGNORECASE)
+    candidate = re.sub(r"\s*```$", "", candidate).strip()
+    try:
+        value = json.loads(candidate)
+        return value if isinstance(value, dict) else None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            value = json.loads(candidate[start:end + 1])
+            return value if isinstance(value, dict) else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+
+def _normalize_recording_plan(value: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not value or not isinstance(value.get("title"), str):
+        return None
+    raw_tasks = value.get("tasks")
+    if not isinstance(raw_tasks, list) or not 1 <= len(raw_tasks) <= 20:
+        return None
+    tasks: list[dict[str, Any]] = []
+    for raw in raw_tasks:
+        if not isinstance(raw, dict):
+            return None
+        if not all(isinstance(raw.get(key), str) and raw.get(key) for key in ("task_id", "title", "prompt")):
+            return None
+        dependencies = raw.get("depends_on")
+        criteria = raw.get("completion_criteria")
+        risk = raw.get("risk")
+        replay_safety = raw.get("replay_safety")
+        if (
+            not isinstance(dependencies, list)
+            or not all(isinstance(item, str) for item in dependencies)
+            or not isinstance(criteria, list)
+            or not all(isinstance(item, str) for item in criteria)
+            or risk not in ("normal", "approval_required")
+            or replay_safety not in ("safe", "idempotent", "non_idempotent")
+        ):
+            return None
+        task = {
+            "task_id": raw["task_id"],
+            "title": raw["title"],
+            "prompt": raw["prompt"],
+            "depends_on": dependencies,
+            "completion_criteria": criteria,
+            "risk": risk,
+            "replay_safety": replay_safety,
+        }
+        if isinstance(raw.get("risk_reason"), str):
+            task["risk_reason"] = raw["risk_reason"]
+        tasks.append(task)
+    return {"title": value["title"], "tasks": tasks}
+
+
+def _build_recording_planner_prompt(frame: dict[str, Any], transcript: str) -> str:
+    asr = frame.get("asr") if isinstance(frame.get("asr"), dict) else {}
+    parts = [
+        "你是会议录音执行规划 Agent。只输出一个合法 JSON 对象，不要 Markdown、解释或事件块。",
+        "把录音中 Agent 可以完成的工作拆成最多 20 项 DAG。研究、整理、文件生成和常规操作应自动执行。",
+        "付费、删除或覆盖、权限和安全变更、不可逆外部操作必须 risk=approval_required；其他任务 risk=normal。",
+        "replay_safety 只能是 safe、idempotent、non_idempotent。",
+        '输出格式：{"title":"工作流标题","tasks":[{"task_id":"稳定短ID","title":"标题","prompt":"完整执行指令","depends_on":[],"completion_criteria":["可检查完成标准"],"risk":"normal","risk_reason":"可选","replay_safety":"safe"}]}',
+    ]
+    if str(asr.get("agent_prompt") or "").strip():
+        parts.append(f'用户要求：{str(asr["agent_prompt"]).strip()}')
+    parts.append(f"录音文本：\n{transcript}")
+    return "\n\n".join(parts)
+
+
+def _build_recording_task_prompt(frame: dict[str, Any]) -> str:
+    task = frame.get("task") if isinstance(frame.get("task"), dict) else {}
+    if task.get("system_kind") == "summary":
+        workflow = (
+            frame.get("workflow_context")
+            if isinstance(frame.get("workflow_context"), dict)
+            else {}
+        )
+        workflow_tasks = (
+            workflow.get("tasks")
+            if isinstance(workflow.get("tasks"), list)
+            else []
+        )
+        results = [
+            {
+                "task_id": item.get("task_id"),
+                "title": item.get("title"),
+                "status": item.get("status"),
+                "attempts": item.get("attempt"),
+                "result_summary": item.get("result_summary"),
+                "error": item.get("last_error"),
+                "evidence": item.get("evidence") or [],
+                "artifacts": item.get("artifacts") or [],
+            }
+            for item in workflow_tasks
+            if isinstance(item, dict) and item.get("system_kind") != "summary"
+        ]
+        return "\n\n".join([
+            "你是 Boson 录音工作流的最终汇总 Agent。不得执行新的外部操作，也不得调用 delegate_task 或递归委派。",
+            f'工作流：{workflow.get("title") or task.get("title") or "录音执行工作流"}',
+            "权威任务快照：\n" + json.dumps(results, ensure_ascii=False),
+            "生成最终摘要、产物清单、失败或阻塞项，以及仍需人工处理的事项。",
+            '完成后只输出 JSON：{"summary":"完整最终汇总","evidence":[{"type":"workflow_summary","description":"已基于 Router 权威任务快照完成汇总"}],"artifacts":[]}',
+        ])
+    criteria = task.get("completion_criteria") if isinstance(task.get("completion_criteria"), list) else []
+    return "\n\n".join([
+        "你是 Boson 录音工作流的隔离执行 Agent。只执行这一项任务，不得调用 delegate_task 或递归委派。",
+        f'任务：{task.get("title") or task.get("task_id") or "未命名任务"}',
+        str(task.get("prompt") or ""),
+        "完成标准：\n" + "\n".join(f"- {item}" for item in criteria),
+        '完成后只输出 JSON：{"summary":"结果摘要","evidence":[{"type":"file|command|test|external_receipt","description":"说明","path":"可选","sha256":"可选","exit_code":0,"passed":true,"receipt_id":"可选"}],"artifacts":[{"filename":"文件名","mime_type":"类型","backend_path":"Agent侧路径","sha256":"哈希","size_bytes":123,"retrieval_ref":"可选"}]}',
+        "成功必须包含至少一条可检查 evidence。不要声称未验证的结果。",
+    ])
+
+
+def _normalize_recording_task_output(
+    value: Optional[dict[str, Any]],
+    *,
+    allow_workflow_summary: bool = False,
+) -> Optional[dict[str, Any]]:
+    if not value or not isinstance(value.get("summary"), str):
+        return None
+    evidence = value.get("evidence")
+    if not isinstance(evidence, list):
+        return None
+    def valid_evidence_item(item: Any) -> bool:
+        if not isinstance(item, dict):
+            return False
+        if not isinstance(item.get("type"), str) or not isinstance(item.get("description"), str):
+            return False
+        evidence_type = item["type"]
+        if evidence_type == "file":
+            return isinstance(item.get("path"), str) and isinstance(item.get("sha256"), str)
+        if evidence_type == "command":
+            return isinstance(item.get("exit_code"), int) and item["exit_code"] == 0
+        if evidence_type == "test":
+            return item.get("passed") is True
+        if evidence_type == "external_receipt":
+            return isinstance(item.get("receipt_id"), str)
+        return allow_workflow_summary and evidence_type == "workflow_summary"
+
+    valid_evidence = [item for item in evidence if valid_evidence_item(item)]
+    if not valid_evidence or len(valid_evidence) != len(evidence):
+        return None
+    artifacts = value.get("artifacts")
+    valid_artifacts = [
+        item for item in artifacts
+        if isinstance(item, dict)
+        and isinstance(item.get("filename"), str)
+        and isinstance(item.get("sha256"), str)
+        and (
+            isinstance(item.get("backend_path"), str)
+            or isinstance(item.get("retrieval_ref"), str)
+        )
+    ] if isinstance(artifacts, list) else []
+    if isinstance(artifacts, list) and len(valid_artifacts) != len(artifacts):
+        return None
+    return {
+        "summary": value["summary"].strip(),
+        "evidence": valid_evidence,
+        "artifacts": valid_artifacts,
+    }
+
+
 def _build_idea_research_report_prompt(
     *,
     transcript: str,
@@ -622,6 +790,9 @@ class BosonRelayAdapter(BasePlatformAdapter):
         self._ever_connected = False
         self._send_lock = asyncio.Lock()
         self._identity_key: Optional[ed25519.Ed25519PrivateKey] = None
+        self._recording_execution_supported = False
+        self._recording_execution_tasks: dict[str, asyncio.Task] = {}
+        self._recording_plan_correlations: dict[str, tuple[str, RecordingCorrelation]] = {}
 
     @property
     def backend_id(self) -> Optional[str]:
@@ -818,6 +989,7 @@ class BosonRelayAdapter(BasePlatformAdapter):
             frame["backend_token"] = self._token
         if self._resume_id:
             frame["resume_id"] = self._resume_id
+        frame["capabilities"] = {"recording_execution_v1": True}
         return frame
 
     def _get_identity_key(self) -> ed25519.Ed25519PrivateKey:
@@ -930,6 +1102,12 @@ class BosonRelayAdapter(BasePlatformAdapter):
             self._handle_account_session_inactive(frame)
         elif frame_type == "message":
             await self._handle_message_frame(frame)
+        elif frame_type == "recording_task_dispatch":
+            self._start_recording_execution_task(frame)
+        elif frame_type == "recording_plan_ack":
+            await self._handle_recording_plan_ack(frame)
+        elif frame_type == "recording_task_cancel":
+            await self._cancel_recording_execution_task(frame)
         elif frame_type == "history_request":
             await self._handle_history_request(frame)
         elif frame_type == "task_list_request":
@@ -1012,6 +1190,11 @@ class BosonRelayAdapter(BasePlatformAdapter):
             if self._backend_id:
                 logger.info("[BosonRelay] Registered as backend %s", self._backend_id)
                 self._display_pairing_qr()
+            capabilities = frame.get("capabilities")
+            self._recording_execution_supported = (
+                isinstance(capabilities, dict)
+                and capabilities.get("recording_execution_v1") is True
+            )
         if self._registered_event:
             self._registered_event.set()
         if self._backend_id and not self._registration_error:
@@ -1217,6 +1400,206 @@ class BosonRelayAdapter(BasePlatformAdapter):
             "client_message_id": message_id,
         })
 
+    def _start_recording_plan_task(
+        self,
+        *,
+        account_id: str,
+        content: str,
+        correlation: RecordingCorrelation,
+        source: Any,
+        frame: dict[str, Any],
+    ) -> None:
+        task = asyncio.create_task(self._run_recording_plan_task(
+            account_id=account_id,
+            content=content,
+            correlation=correlation,
+            source=source,
+            frame=frame,
+        ))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _run_recording_plan_task(
+        self,
+        *,
+        account_id: str,
+        content: str,
+        correlation: RecordingCorrelation,
+        source: Any,
+        frame: dict[str, Any],
+    ) -> None:
+        try:
+            if self._isolated_task_handler is None:
+                raise RuntimeError("Hermes isolated task handler is not configured")
+            recording_id = (
+                correlation.recording_id
+                or correlation.client_message_id
+                or str(frame.get("message_id") or "")
+            )
+            safe_recording_id = re.sub(r"[^a-zA-Z0-9._-]+", "-", recording_id)
+            workflow_id = f"recording-{safe_recording_id}"
+            result = await self._isolated_task_handler(
+                _build_recording_planner_prompt(
+                    frame,
+                    _recording_transcript_from_content(content),
+                ),
+                source,
+                f"{workflow_id}-planner",
+            )
+            plan = _normalize_recording_plan(_parse_json_object(
+                str(result.get("final_response") or "")
+            ))
+            if plan is None:
+                raise RuntimeError("Planner did not return a valid recording task DAG")
+            self._recording_plan_correlations[workflow_id] = (account_id, correlation)
+            await self._send_json({
+                "type": "recording_plan_submit",
+                "account_id": account_id,
+                "backend_id": self._backend_id or "",
+                "recording_id": recording_id,
+                "workflow_id": workflow_id,
+                "title": plan["title"],
+                "tasks": plan["tasks"],
+                "timestamp": _utc_timestamp(),
+            })
+            await self._send_recording_event(account_id, correlation, {
+                "kind": "status",
+                "title": "Agent 执行计划已提交",
+                "content": f'已生成 {len(plan["tasks"])} 项可执行任务，等待 Router 调度。',
+                "status": "completed",
+                "data": {
+                    "workflow_id": workflow_id,
+                    "task_count": len(plan["tasks"]),
+                },
+            })
+        except Exception as exc:
+            logger.exception("[BosonRelay] Recording planner failed")
+            await self._send_recording_event(account_id, correlation, {
+                "kind": "error",
+                "title": "Agent 执行计划生成失败",
+                "content": str(exc),
+                "status": "failed",
+            })
+
+    async def _handle_recording_plan_ack(self, frame: dict[str, Any]) -> None:
+        workflow_id = str(frame.get("workflow_id") or "")
+        pending = self._recording_plan_correlations.pop(workflow_id, None)
+        if not pending or frame.get("accepted") is True:
+            return
+        account_id, correlation = pending
+        await self._send_recording_event(account_id, correlation, {
+            "kind": "error",
+            "title": "Agent 执行计划未被接受",
+            "content": str(
+                frame.get("error")
+                or frame.get("error_code")
+                or "Router 拒绝了录音执行计划。"
+            ),
+            "status": "failed",
+            "data": {
+                "workflow_id": workflow_id,
+                "error_code": frame.get("error_code"),
+            },
+        })
+
+    def _start_recording_execution_task(self, frame: dict[str, Any]) -> None:
+        task = frame.get("task") if isinstance(frame.get("task"), dict) else {}
+        key = f'{frame.get("workflow_id")}:{task.get("task_id")}:{task.get("attempt")}'
+        if key in self._recording_execution_tasks:
+            return
+        execution = asyncio.create_task(self._run_recording_execution_task(frame, key))
+        self._recording_execution_tasks[key] = execution
+        self._background_tasks.add(execution)
+        execution.add_done_callback(self._background_tasks.discard)
+        execution.add_done_callback(lambda _task: self._recording_execution_tasks.pop(key, None))
+
+    async def _run_recording_execution_task(self, frame: dict[str, Any], key: str) -> None:
+        task = frame.get("task") if isinstance(frame.get("task"), dict) else {}
+        account_id = str(frame.get("account_id") or "")
+        label = self._paired_accounts.get(account_id, account_id)
+        source = self.build_source(
+            chat_id=account_id,
+            chat_name=label,
+            chat_type="dm",
+            user_id=account_id,
+            user_name=label,
+        )
+        executor_ref = str(frame.get("idempotency_key") or key)
+        heartbeat_interval = max(
+            5.0,
+            float(frame.get("heartbeat_interval_ms") or 30000) / 1000.0,
+        )
+
+        async def heartbeat() -> None:
+            while True:
+                await asyncio.sleep(heartbeat_interval)
+                await self._send_json({
+                    "type": "recording_task_heartbeat",
+                    "workflow_id": frame.get("workflow_id"),
+                    "task_id": task.get("task_id"),
+                    "attempt": task.get("attempt"),
+                    "executor_ref": executor_ref,
+                    "timestamp": _utc_timestamp(),
+                })
+
+        heartbeat_task = asyncio.create_task(heartbeat())
+        try:
+            if self._isolated_task_handler is None:
+                raise RuntimeError("Hermes isolated task handler is not configured")
+            result = await self._isolated_task_handler(
+                _build_recording_task_prompt(frame),
+                source,
+                executor_ref,
+            )
+            output = _normalize_recording_task_output(
+                _parse_json_object(str(result.get("final_response") or "")),
+                allow_workflow_summary=task.get("system_kind") == "summary",
+            )
+            if output is None:
+                raise RuntimeError("Isolated Agent did not return verifiable evidence")
+            await self._send_json({
+                "type": "recording_task_result",
+                "workflow_id": frame.get("workflow_id"),
+                "task_id": task.get("task_id"),
+                "attempt": task.get("attempt"),
+                "status": "succeeded",
+                "summary": output["summary"],
+                "evidence": output["evidence"],
+                "artifacts": output["artifacts"],
+                "executor_ref": executor_ref,
+                "timestamp": _utc_timestamp(),
+            })
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._send_json({
+                "type": "recording_task_result",
+                "workflow_id": frame.get("workflow_id"),
+                "task_id": task.get("task_id"),
+                "attempt": task.get("attempt"),
+                "status": "failed",
+                "summary": "Task execution failed",
+                "error": str(exc),
+                "evidence": [],
+                "artifacts": [],
+                "executor_ref": executor_ref,
+                "timestamp": _utc_timestamp(),
+            })
+        finally:
+            heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+    async def _cancel_recording_execution_task(self, frame: dict[str, Any]) -> None:
+        key = f'{frame.get("workflow_id")}:{frame.get("task_id")}:{frame.get("attempt")}'
+        task = self._recording_execution_tasks.get(key)
+        executor_ref = key
+        if task:
+            if self._isolated_task_cancel_handler is not None:
+                await self._isolated_task_cancel_handler(executor_ref)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._recording_execution_tasks.pop(key, None)
+
     async def _handle_message_frame(self, frame: dict[str, Any]) -> None:
         message_id = str(frame.get("message_id") or frame.get("seq") or "").strip()
         if message_id:
@@ -1258,6 +1641,16 @@ class BosonRelayAdapter(BasePlatformAdapter):
             or frame.get("timestamp")
             or ""
         ) or None
+
+        if recording_correlation and self._recording_execution_supported:
+            self._start_recording_plan_task(
+                account_id=account_id,
+                content=content,
+                correlation=recording_correlation,
+                source=source,
+                frame=frame,
+            )
+            return
 
         if _is_idea_recording(recording_correlation):
             self._start_recording_report_task(

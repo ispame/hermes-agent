@@ -2008,6 +2008,8 @@ class GatewayRunner:
             
             # Set up message + fatal error handlers
             adapter.set_message_handler(self._handle_message)
+            adapter.set_isolated_task_handler(self._run_isolated_agent_task)
+            adapter.set_isolated_task_cancel_handler(self._cancel_isolated_agent_task)
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
             adapter.set_busy_session_handler(self._handle_active_session_busy_message)
@@ -2399,6 +2401,8 @@ class GatewayRunner:
                         continue
 
                     adapter.set_message_handler(self._handle_message)
+                    adapter.set_isolated_task_handler(self._run_isolated_agent_task)
+                    adapter.set_isolated_task_cancel_handler(self._cancel_isolated_agent_task)
                     adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
                     adapter.set_session_store(self.session_store)
                     adapter.set_busy_session_handler(self._handle_active_session_busy_message)
@@ -6368,12 +6372,80 @@ class GatewayRunner:
         preview = prompt[:60] + ("..." if len(prompt) > 60 else "")
         return f'🔄 Background task started: "{preview}"\nTask ID: {task_id}\nYou can keep chatting — results will appear when done.'
 
+    async def _run_isolated_agent_task(
+        self, prompt: str, source: "SessionSource", task_id: str
+    ) -> dict[str, Any]:
+        """Run one independent AIAgent session and return its raw result."""
+        from run_agent import AIAgent
+
+        user_config = _load_gateway_config()
+        model, runtime_kwargs = self._resolve_session_agent_runtime(
+            source=source,
+            user_config=user_config,
+        )
+        if not runtime_kwargs.get("api_key"):
+            raise RuntimeError("no provider credentials configured")
+
+        platform_key = _platform_config_key(source.platform)
+
+        from hermes_cli.tools_config import _get_platform_tools
+        enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
+        enabled_toolsets = [item for item in enabled_toolsets if item != "delegation"]
+
+        pr = self._provider_routing
+        max_iterations = int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
+        reasoning_config = self._load_reasoning_config()
+        self._reasoning_config = reasoning_config
+        self._service_tier = self._load_service_tier()
+        turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
+
+        def run_sync():
+            agent = AIAgent(
+                model=turn_route["model"],
+                **turn_route["runtime"],
+                max_iterations=max_iterations,
+                quiet_mode=True,
+                verbose_logging=False,
+                enabled_toolsets=enabled_toolsets,
+                disabled_toolsets=["delegation"],
+                reasoning_config=reasoning_config,
+                service_tier=self._service_tier,
+                request_overrides=turn_route.get("request_overrides"),
+                providers_allowed=pr.get("only"),
+                providers_ignored=pr.get("ignore"),
+                providers_order=pr.get("order"),
+                provider_sort=pr.get("sort"),
+                provider_require_parameters=pr.get("require_parameters", False),
+                provider_data_collection=pr.get("data_collection"),
+                session_id=task_id,
+                platform=platform_key,
+                user_id=source.user_id,
+                session_db=self._session_db,
+                fallback_model=self._fallback_model,
+            )
+            self._running_agents[task_id] = agent
+            try:
+                return agent.run_conversation(
+                    user_message=prompt,
+                    task_id=task_id,
+                )
+            finally:
+                self._running_agents.pop(task_id, None)
+                self._cleanup_agent_resources(agent)
+
+        result = await self._run_in_executor_with_context(run_sync)
+        return result or {}
+
+    async def _cancel_isolated_agent_task(self, task_id: str) -> None:
+        """Request cancellation of an isolated agent by its stable executor id."""
+        agent = self._running_agents.get(task_id)
+        if agent and hasattr(agent, "interrupt"):
+            agent.interrupt("Recording workflow task cancelled")
+
     async def _run_background_task(
         self, prompt: str, source: "SessionSource", task_id: str
     ) -> None:
         """Execute a background agent task and deliver the result to the chat."""
-        from run_agent import AIAgent
-
         adapter = self.adapters.get(source.platform)
         if not adapter:
             logger.warning("No adapter for platform %s in background task %s", source.platform, task_id)
@@ -6382,63 +6454,7 @@ class GatewayRunner:
         _thread_metadata = {"thread_id": source.thread_id} if source.thread_id else None
 
         try:
-            user_config = _load_gateway_config()
-            model, runtime_kwargs = self._resolve_session_agent_runtime(
-                source=source,
-                user_config=user_config,
-            )
-            if not runtime_kwargs.get("api_key"):
-                await adapter.send(
-                    source.chat_id,
-                    f"❌ Background task {task_id} failed: no provider credentials configured.",
-                    metadata=_thread_metadata,
-                )
-                return
-
-            platform_key = _platform_config_key(source.platform)
-
-            from hermes_cli.tools_config import _get_platform_tools
-            enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
-
-            pr = self._provider_routing
-            max_iterations = int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
-            reasoning_config = self._load_reasoning_config()
-            self._reasoning_config = reasoning_config
-            self._service_tier = self._load_service_tier()
-            turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
-
-            def run_sync():
-                agent = AIAgent(
-                    model=turn_route["model"],
-                    **turn_route["runtime"],
-                    max_iterations=max_iterations,
-                    quiet_mode=True,
-                    verbose_logging=False,
-                    enabled_toolsets=enabled_toolsets,
-                    reasoning_config=reasoning_config,
-                    service_tier=self._service_tier,
-                    request_overrides=turn_route.get("request_overrides"),
-                    providers_allowed=pr.get("only"),
-                    providers_ignored=pr.get("ignore"),
-                    providers_order=pr.get("order"),
-                    provider_sort=pr.get("sort"),
-                    provider_require_parameters=pr.get("require_parameters", False),
-                    provider_data_collection=pr.get("data_collection"),
-                    session_id=task_id,
-                    platform=platform_key,
-                    user_id=source.user_id,
-                    session_db=self._session_db,
-                    fallback_model=self._fallback_model,
-                )
-                try:
-                    return agent.run_conversation(
-                        user_message=prompt,
-                        task_id=task_id,
-                    )
-                finally:
-                    self._cleanup_agent_resources(agent)
-
-            result = await self._run_in_executor_with_context(run_sync)
+            result = await self._run_isolated_agent_task(prompt, source, task_id)
 
             response = result.get("final_response", "") if result else ""
             if not response and result and result.get("error"):
