@@ -529,6 +529,11 @@ PLATFORM_HINTS = {
         "in your response. Images (.jpg, .png, .webp) are uploaded and displayed "
         "inline, audio files as voice messages, and other files as attachments."
     ),
+    "bosonrelay": (
+        "You are chatting through the BosonRelay iPhone app bridge. Treat it like a direct "
+        "mobile text conversation. Keep responses readable on a phone. BosonRelay currently "
+        "supports text only, so do not attempt to send MEDIA: attachments, voice, images, or files."
+    ),
     "weixin": (
         "You are on Weixin/WeChat. Markdown formatting is supported, so you may use it when "
         "it improves readability, but keep the message compact and chat-friendly. You can send media files natively: "

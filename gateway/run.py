@@ -3880,6 +3880,7 @@ class GatewayRunner:
             "SMS_ALLOWED_USERS", "MATTERMOST_ALLOWED_USERS",
             "MATRIX_ALLOWED_USERS", "DINGTALK_ALLOWED_USERS",
             "FEISHU_ALLOWED_USERS",
+            "BOSONRELAY_ALLOWED_USERS",
             "WECOM_ALLOWED_USERS",
             "WECOM_CALLBACK_ALLOWED_USERS",
             "WEIXIN_ALLOWED_USERS",
@@ -3895,6 +3896,7 @@ class GatewayRunner:
             "SMS_ALLOW_ALL_USERS", "MATTERMOST_ALLOW_ALL_USERS",
             "MATRIX_ALLOW_ALL_USERS", "DINGTALK_ALLOW_ALL_USERS",
             "FEISHU_ALLOW_ALL_USERS",
+            "BOSONRELAY_ALLOW_ALL_USERS",
             "WECOM_ALLOW_ALL_USERS",
             "WECOM_CALLBACK_ALLOW_ALL_USERS",
             "WEIXIN_ALLOW_ALL_USERS",
@@ -4042,6 +4044,8 @@ class GatewayRunner:
             
             # Set up message + fatal error handlers
             adapter.set_message_handler(self._handle_message)
+            adapter.set_isolated_task_handler(self._run_isolated_agent_task)
+            adapter.set_isolated_task_cancel_handler(self._cancel_isolated_agent_task)
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
             adapter.set_busy_session_handler(self._handle_active_session_busy_message)
@@ -5655,6 +5659,8 @@ class GatewayRunner:
                         continue
 
                     adapter.set_message_handler(self._handle_message)
+                    adapter.set_isolated_task_handler(self._run_isolated_agent_task)
+                    adapter.set_isolated_task_cancel_handler(self._cancel_isolated_agent_task)
                     adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
                     adapter.set_session_store(self.session_store)
                     adapter.set_busy_session_handler(self._handle_active_session_busy_message)
@@ -6202,6 +6208,13 @@ class GatewayRunner:
                 return None
             return FeishuAdapter(config)
 
+        elif platform == Platform.BOSONRELAY:
+            from gateway.platforms.bosonrelay import BosonRelayAdapter, check_bosonrelay_requirements
+            if not check_bosonrelay_requirements():
+                logger.warning("BosonRelay: aiohttp not installed")
+                return None
+            return BosonRelayAdapter(config)
+
         elif platform == Platform.WECOM_CALLBACK:
             from gateway.platforms.wecom_callback import (
                 WecomCallbackAdapter,
@@ -6343,6 +6356,7 @@ class GatewayRunner:
             Platform.MATRIX: "MATRIX_ALLOWED_USERS",
             Platform.DINGTALK: "DINGTALK_ALLOWED_USERS",
             Platform.FEISHU: "FEISHU_ALLOWED_USERS",
+            Platform.BOSONRELAY: "BOSONRELAY_ALLOWED_USERS",
             Platform.WECOM: "WECOM_ALLOWED_USERS",
             Platform.WECOM_CALLBACK: "WECOM_CALLBACK_ALLOWED_USERS",
             Platform.WEIXIN: "WEIXIN_ALLOWED_USERS",
@@ -6369,6 +6383,7 @@ class GatewayRunner:
             Platform.MATRIX: "MATRIX_ALLOW_ALL_USERS",
             Platform.DINGTALK: "DINGTALK_ALLOW_ALL_USERS",
             Platform.FEISHU: "FEISHU_ALLOW_ALL_USERS",
+            Platform.BOSONRELAY: "BOSONRELAY_ALLOW_ALL_USERS",
             Platform.WECOM: "WECOM_ALLOW_ALL_USERS",
             Platform.WECOM_CALLBACK: "WECOM_CALLBACK_ALLOW_ALL_USERS",
             Platform.WEIXIN: "WEIXIN_ALLOW_ALL_USERS",
@@ -6543,6 +6558,7 @@ class GatewayRunner:
                 Platform.MATRIX:   "MATRIX_ALLOWED_USERS",
                 Platform.DINGTALK: "DINGTALK_ALLOWED_USERS",
                 Platform.FEISHU:   "FEISHU_ALLOWED_USERS",
+                Platform.BOSONRELAY: "BOSONRELAY_ALLOWED_USERS",
                 Platform.WECOM:    "WECOM_ALLOWED_USERS",
                 Platform.WECOM_CALLBACK: "WECOM_CALLBACK_ALLOWED_USERS",
                 Platform.WEIXIN:   "WEIXIN_ALLOWED_USERS",
@@ -11531,6 +11547,91 @@ class GatewayRunner:
         preview = prompt[:60] + ("..." if len(prompt) > 60 else "")
         return t("gateway.background.started", preview=preview, task_id=task_id)
 
+    async def _run_isolated_agent_task(
+        self,
+        prompt: str,
+        source: "SessionSource",
+        task_id: str,
+    ) -> dict[str, Any]:
+        """Run an independent AIAgent task and return its raw result."""
+        from run_agent import AIAgent
+
+        user_config = _load_gateway_config()
+        model, runtime_kwargs = self._resolve_session_agent_runtime(
+            source=source,
+            user_config=user_config,
+        )
+        if not runtime_kwargs.get("api_key"):
+            raise RuntimeError("no provider credentials configured")
+
+        platform_key = _platform_config_key(source.platform)
+
+        from hermes_cli.tools_config import _get_platform_tools
+        enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
+        enabled_toolsets = [item for item in enabled_toolsets if item != "delegation"]
+        agent_cfg = user_config.get("agent") or {}
+        configured_disabled = agent_cfg.get("disabled_toolsets") or []
+        if isinstance(configured_disabled, str):
+            configured_disabled = [configured_disabled]
+        if not isinstance(configured_disabled, list):
+            configured_disabled = []
+        disabled_toolsets = list(dict.fromkeys([*configured_disabled, "delegation"]))
+
+        pr = self._provider_routing
+        max_iterations = int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
+        reasoning_config = self._resolve_session_reasoning_config(source=source)
+        self._reasoning_config = reasoning_config
+        self._service_tier = self._load_service_tier()
+        turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
+
+        def run_sync():
+            agent = AIAgent(
+                model=turn_route["model"],
+                **turn_route["runtime"],
+                max_iterations=max_iterations,
+                quiet_mode=True,
+                verbose_logging=False,
+                enabled_toolsets=enabled_toolsets,
+                disabled_toolsets=disabled_toolsets,
+                reasoning_config=reasoning_config,
+                service_tier=self._service_tier,
+                request_overrides=turn_route.get("request_overrides"),
+                providers_allowed=pr.get("only"),
+                providers_ignored=pr.get("ignore"),
+                providers_order=pr.get("order"),
+                provider_sort=pr.get("sort"),
+                provider_require_parameters=pr.get("require_parameters", False),
+                provider_data_collection=pr.get("data_collection"),
+                session_id=task_id,
+                platform=platform_key,
+                user_id=source.user_id,
+                user_name=source.user_name,
+                chat_id=source.chat_id,
+                chat_name=source.chat_name,
+                chat_type=source.chat_type,
+                thread_id=source.thread_id,
+                session_db=self._session_db,
+                fallback_model=self._fallback_model,
+            )
+            self._running_agents[task_id] = agent
+            try:
+                return agent.run_conversation(
+                    user_message=prompt,
+                    task_id=task_id,
+                )
+            finally:
+                self._running_agents.pop(task_id, None)
+                self._cleanup_agent_resources(agent)
+
+        result = await self._run_in_executor_with_context(run_sync)
+        return result or {}
+
+    async def _cancel_isolated_agent_task(self, task_id: str) -> None:
+        """Request cancellation of an isolated agent task."""
+        agent = self._running_agents.get(task_id)
+        if agent and hasattr(agent, "interrupt"):
+            agent.interrupt("Recording workflow task cancelled")
+
     async def _run_background_task(
         self,
         prompt: str,
@@ -13695,7 +13796,7 @@ class GatewayRunner:
         Platform.TELEGRAM, Platform.DISCORD, Platform.SLACK, Platform.WHATSAPP,
         Platform.SIGNAL, Platform.MATTERMOST, Platform.MATRIX,
         Platform.HOMEASSISTANT, Platform.EMAIL, Platform.SMS, Platform.DINGTALK,
-        Platform.FEISHU, Platform.WECOM, Platform.WECOM_CALLBACK, Platform.WEIXIN, Platform.BLUEBUBBLES, Platform.QQBOT, Platform.LOCAL,
+        Platform.FEISHU, Platform.BOSONRELAY, Platform.WECOM, Platform.WECOM_CALLBACK, Platform.WEIXIN, Platform.BLUEBUBBLES, Platform.QQBOT, Platform.LOCAL,
     })
 
     async def _handle_debug_command(self, event: MessageEvent) -> str:

@@ -1299,6 +1299,8 @@ _RETRYABLE_ERROR_PATTERNS = (
 # reply), an ``EphemeralReply`` to opt the reply into auto-deletion, or
 # ``None`` when the response was already delivered (e.g. via streaming).
 MessageHandler = Callable[[MessageEvent], Awaitable[Optional[Union[str, "EphemeralReply"]]]]
+IsolatedTaskHandler = Callable[[str, Any, str], Awaitable[dict[str, Any]]]
+IsolatedTaskCancelHandler = Callable[[str], Awaitable[None]]
 
 
 def resolve_channel_prompt(
@@ -1401,6 +1403,8 @@ class BasePlatformAdapter(ABC):
         self.config = config
         self.platform = platform
         self._message_handler: Optional[MessageHandler] = None
+        self._isolated_task_handler: Optional[IsolatedTaskHandler] = None
+        self._isolated_task_cancel_handler: Optional[IsolatedTaskCancelHandler] = None
         self._running = False
         self._fatal_error_code: Optional[str] = None
         self._fatal_error_message: Optional[str] = None
@@ -1655,6 +1659,14 @@ class BasePlatformAdapter(ABC):
         an optional response string.
         """
         self._message_handler = handler
+
+    def set_isolated_task_handler(self, handler: IsolatedTaskHandler) -> None:
+        """Set the handler for isolated agent tasks."""
+        self._isolated_task_handler = handler
+
+    def set_isolated_task_cancel_handler(self, handler: IsolatedTaskCancelHandler) -> None:
+        """Set the cancellation hook for isolated agent tasks."""
+        self._isolated_task_cancel_handler = handler
 
     def set_busy_session_handler(self, handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]]) -> None:
         """Set an optional handler for messages arriving during active sessions."""
