@@ -88,6 +88,7 @@ DEFAULT_GATEWAY_URL = "wss://boson-tech.top/ws"
 DEFAULT_LABEL = "Hermes BosonRelay"
 DEFAULT_HEARTBEAT_INTERVAL = 30.0
 DEFAULT_RECONNECT_INTERVAL = 5.0
+DEFAULT_SEND_CONFIRM_TIMEOUT = 3.0
 DEFAULT_HISTORY_LIMIT = 30
 MAX_HISTORY_LIMIT = 100
 STATE_FILE_NAME = "bosonrelay_state.json"
@@ -96,6 +97,15 @@ UNSUPPORTED_MEDIA_TEXT = (
     "BosonRelay for Hermes currently supports text messages only. "
     "Audio, images, files, and other media are not supported yet."
 )
+NON_RETRYABLE_SEND_ERROR_CODES = frozenset({
+    "AUTH_FAILED",
+    "CLIENT_NOT_REGISTERED",
+    "FORBIDDEN",
+    "INVALID_CLIENT_TYPE",
+    "INVALID_FRAME",
+    "NOT_PAIRED",
+    "UNAUTHORIZED",
+})
 
 
 def check_bosonrelay_requirements() -> bool:
@@ -897,6 +907,7 @@ class BosonRelaySettings:
     auto_approve_pairs: bool
     heartbeat_interval: float
     reconnect_interval: float
+    send_confirm_timeout: float
 
     @classmethod
     def from_config(cls, config: PlatformConfig) -> "BosonRelaySettings":
@@ -950,6 +961,11 @@ class BosonRelaySettings:
                 or os.getenv("BOSONRELAY_RECONNECT_INTERVAL"),
                 DEFAULT_RECONNECT_INTERVAL,
             ),
+            send_confirm_timeout=_coerce_float(
+                extra.get("send_confirm_timeout")
+                or os.getenv("BOSONRELAY_SEND_CONFIRM_TIMEOUT"),
+                DEFAULT_SEND_CONFIRM_TIMEOUT,
+            ),
         )
 
 
@@ -979,6 +995,8 @@ class BosonRelayAdapter(BasePlatformAdapter):
         self._want_connection = False
         self._ever_connected = False
         self._send_lock = asyncio.Lock()
+        self._send_confirm_lock = asyncio.Lock()
+        self._pending_sends: dict[str, asyncio.Future[SendResult]] = {}
         self._identity_key: Optional[ed25519.Ed25519PrivateKey] = None
         self._recording_execution_supported = False
         self._recording_execution_tasks: dict[str, asyncio.Task] = {}
@@ -1084,24 +1102,40 @@ class BosonRelayAdapter(BasePlatformAdapter):
             })
         content = parsed_reply.display_text if correlation else content
 
-        message_id = f"hermes-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
-        frame = {
-            "type": "message",
-            "account_id": target,
-            "backend_id": self._backend_id,
-            "message_id": message_id,
-            "content": content,
-            "content_type": "text",
-            "timestamp": _utc_timestamp(),
-            "client_message_id": message_id,
-        }
+        async with self._send_confirm_lock:
+            message_id = f"hermes-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+            frame = {
+                "type": "message",
+                "account_id": target,
+                "backend_id": self._backend_id,
+                "message_id": message_id,
+                "content": content,
+                "content_type": "text",
+                "timestamp": _utc_timestamp(),
+                "client_message_id": message_id,
+            }
 
-        try:
-            await self._send_json(frame)
-        except Exception as exc:
-            return SendResult(success=False, error=str(exc), retryable=True)
-
-        return SendResult(success=True, message_id=message_id, raw_response=frame)
+            loop = asyncio.get_running_loop()
+            pending: asyncio.Future[SendResult] = loop.create_future()
+            self._pending_sends[message_id] = pending
+            try:
+                await self._send_json(frame)
+                try:
+                    return await asyncio.wait_for(
+                        pending,
+                        timeout=self.settings.send_confirm_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    logger.debug(
+                        "[BosonRelay] No router send confirmation for message_id=%s within %.1fs; treating as submitted",
+                        message_id,
+                        self.settings.send_confirm_timeout,
+                    )
+                    return SendResult(success=True, message_id=message_id, raw_response=frame)
+            except Exception as exc:
+                return SendResult(success=False, error=str(exc), retryable=True)
+            finally:
+                self._pending_sends.pop(message_id, None)
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         return {
@@ -1241,6 +1275,10 @@ class BosonRelayAdapter(BasePlatformAdapter):
 
     async def _close_socket(self, close_reader: bool = True) -> None:
         current = asyncio.current_task()
+        self._fail_all_pending_sends(
+            "BosonRelay WebSocket disconnected before router confirmation",
+            retryable=True,
+        )
 
         if self._heartbeat_task and self._heartbeat_task is not current and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
@@ -1280,6 +1318,85 @@ class BosonRelayAdapter(BasePlatformAdapter):
             return
         await self._handle_frame(frame)
 
+    def _pending_send_message_id(self, frame: dict[str, Any]) -> Optional[str]:
+        message_id = (
+            frame.get("message_id")
+            or frame.get("client_message_id")
+            or frame.get("seq")
+        )
+        if message_id:
+            return str(message_id)
+        if len(self._pending_sends) == 1:
+            return next(iter(self._pending_sends))
+        return None
+
+    def _resolve_pending_send_success(self, frame: dict[str, Any]) -> bool:
+        message_id = self._pending_send_message_id(frame)
+        if not message_id:
+            return False
+        pending = self._pending_sends.get(message_id)
+        if pending is None or pending.done():
+            return False
+        pending.set_result(SendResult(
+            success=True,
+            message_id=message_id,
+            raw_response=frame,
+        ))
+        return True
+
+    def _send_error_text(self, frame: dict[str, Any], fallback: str) -> str:
+        code = str(frame.get("code") or "").strip()
+        message = str(
+            frame.get("message")
+            or frame.get("reason")
+            or frame.get("error")
+            or fallback
+        ).strip()
+        if code and message:
+            return f"{code}: {message}"
+        return code or message or fallback
+
+    def _resolve_pending_send_failure(
+        self,
+        frame: dict[str, Any],
+        *,
+        fallback: str,
+        retryable: bool,
+    ) -> bool:
+        message_id = self._pending_send_message_id(frame)
+        if not message_id:
+            return False
+        pending = self._pending_sends.get(message_id)
+        if pending is None or pending.done():
+            return False
+        pending.set_result(SendResult(
+            success=False,
+            message_id=message_id,
+            error=self._send_error_text(frame, fallback),
+            raw_response=frame,
+            retryable=retryable,
+        ))
+        return True
+
+    def _router_error_retryable(self, frame: dict[str, Any]) -> bool:
+        code = str(frame.get("code") or "").strip().upper()
+        if not code:
+            return True
+        return code not in NON_RETRYABLE_SEND_ERROR_CODES
+
+    def _fail_all_pending_sends(self, error: str, *, retryable: bool) -> None:
+        pending_sends = list(self._pending_sends.items())
+        self._pending_sends.clear()
+        for message_id, pending in pending_sends:
+            if pending.done():
+                continue
+            pending.set_result(SendResult(
+                success=False,
+                message_id=message_id,
+                error=error,
+                retryable=retryable,
+            ))
+
     async def _handle_frame(self, frame: dict[str, Any]) -> None:
         frame_type = str(frame.get("type") or "")
 
@@ -1318,11 +1435,17 @@ class BosonRelayAdapter(BasePlatformAdapter):
         elif frame_type == "pong":
             logger.debug("[BosonRelay] Received pong")
         elif frame_type in ("message_ack", "ack"):
+            self._resolve_pending_send_success(frame)
             logger.debug(
                 "[BosonRelay] Received message ack for message_id=%s",
                 frame.get("message_id") or frame.get("seq"),
             )
         elif frame_type in ("message_delivery_failed", "delivery_failed"):
+            self._resolve_pending_send_failure(
+                frame,
+                fallback="BosonRelay message delivery failed",
+                retryable=True,
+            )
             logger.warning(
                 "[BosonRelay] Delivery failed for message_id=%s reason=%s",
                 frame.get("message_id") or frame.get("seq"),
@@ -1336,6 +1459,11 @@ class BosonRelayAdapter(BasePlatformAdapter):
         elif frame_type == "pairs_list":
             self._handle_pairs_list(frame)
         elif frame_type == "error":
+            self._resolve_pending_send_failure(
+                frame,
+                fallback="BosonRelay router error",
+                retryable=self._router_error_retryable(frame),
+            )
             logger.warning(
                 "[BosonRelay] Router error %s: %s",
                 frame.get("code") or "unknown",
@@ -2415,7 +2543,25 @@ class BosonRelayAdapter(BasePlatformAdapter):
             transcript = session_store.load_transcript(entry.session_id)
         history = self._transcript_to_history_items(transcript)
         before_ts = _parse_timestamp(frame.get("before_timestamp"))
-        if before_ts:
+        before_message_id = str(frame.get("before_message_id") or "").strip()
+        if before_message_id:
+            cursor_index = next(
+                (
+                    index
+                    for index, item in enumerate(history)
+                    if str(item.get("message_id") or "") == before_message_id
+                    and (not before_ts or _parse_timestamp(item.get("timestamp")) == before_ts)
+                ),
+                None,
+            )
+            if cursor_index is not None:
+                history = history[:cursor_index]
+            elif before_ts:
+                history = [
+                    item for item in history
+                    if _parse_timestamp(item.get("timestamp")) < before_ts
+                ]
+        elif before_ts:
             history = [
                 item for item in history
                 if _parse_timestamp(item.get("timestamp")) < before_ts

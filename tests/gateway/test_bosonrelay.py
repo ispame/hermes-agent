@@ -82,6 +82,7 @@ def _make_adapter(extra=None):
         "gateway_url": "wss://router.example/ws",
         "label": "Test Relay",
         "token": "tok",
+        "send_confirm_timeout": 0.05,
     }
     if extra:
         cfg_extra.update(extra)
@@ -89,6 +90,11 @@ def _make_adapter(extra=None):
     adapter._ws = FakeWebSocket()
     adapter._backend_id = "bk_test"
     return adapter
+
+
+async def _wait_for_last_message_frame(adapter):
+    await _wait_for(lambda: any(frame.get("type") == "message" for frame in adapter._ws.sent))
+    return next(frame for frame in reversed(adapter._ws.sent) if frame.get("type") == "message")
 
 
 def _load_ed25519_public_key(public_key_b64: str):
@@ -849,6 +855,87 @@ async def test_send_delivers_text_message_to_account_id():
 
 
 @pytest.mark.asyncio
+async def test_send_waits_for_router_ack_before_success():
+    adapter = _make_adapter({"send_confirm_timeout": 1.0})
+
+    send_task = asyncio.create_task(adapter.send("acct_1", "hi back"))
+    sent = await _wait_for_last_message_frame(adapter)
+    await asyncio.sleep(0)
+
+    assert send_task.done() is False
+
+    await adapter._handle_frame({
+        "type": "message_ack",
+        "message_id": sent["message_id"],
+    })
+    result = await asyncio.wait_for(send_task, timeout=0.2)
+
+    assert result.success is True
+    assert result.message_id == sent["message_id"]
+
+
+@pytest.mark.asyncio
+async def test_send_returns_failure_when_router_reports_not_paired_without_message_id():
+    adapter = _make_adapter({"send_confirm_timeout": 1.0})
+
+    send_task = asyncio.create_task(adapter.send("device_5B11F72B", "hi back"))
+    sent = await _wait_for_last_message_frame(adapter)
+    await asyncio.sleep(0)
+
+    assert send_task.done() is False
+    assert sent["account_id"] == "device_5B11F72B"
+
+    await adapter._handle_frame({
+        "type": "error",
+        "code": "NOT_PAIRED",
+        "message": "App not paired with this backend",
+    })
+    result = await asyncio.wait_for(send_task, timeout=0.2)
+
+    assert result.success is False
+    assert result.retryable is False
+    assert result.message_id == sent["message_id"]
+    assert "NOT_PAIRED" in result.error
+    assert "App not paired" in result.error
+
+
+@pytest.mark.asyncio
+async def test_concurrent_sends_are_serialized_for_untagged_router_errors():
+    adapter = _make_adapter({"send_confirm_timeout": 1.0})
+
+    first_task = asyncio.create_task(adapter.send("acct_1", "first"))
+    second_task = asyncio.create_task(adapter.send("device_5B11F72B", "second"))
+    first_sent = await _wait_for_last_message_frame(adapter)
+    await asyncio.sleep(0.05)
+
+    assert [frame for frame in adapter._ws.sent if frame.get("type") == "message"] == [first_sent]
+
+    await adapter._handle_frame({
+        "type": "message_ack",
+        "message_id": first_sent["message_id"],
+    })
+    first_result = await asyncio.wait_for(first_task, timeout=0.2)
+
+    assert first_result.success is True
+
+    await _wait_for(lambda: len([frame for frame in adapter._ws.sent if frame.get("type") == "message"]) == 2)
+    second_sent = [frame for frame in adapter._ws.sent if frame.get("type") == "message"][-1]
+    assert second_sent["account_id"] == "device_5B11F72B"
+
+    await adapter._handle_frame({
+        "type": "error",
+        "code": "NOT_PAIRED",
+        "message": "App not paired with this backend",
+    })
+    second_result = await asyncio.wait_for(second_task, timeout=0.2)
+
+    assert second_result.success is False
+    assert second_result.retryable is False
+    assert second_result.message_id == second_sent["message_id"]
+    assert "NOT_PAIRED" in second_result.error
+
+
+@pytest.mark.asyncio
 async def test_recording_reply_emits_events_and_strips_structured_blocks():
     adapter = _make_adapter()
     adapter.handle_message = AsyncMock()
@@ -1044,6 +1131,140 @@ async def test_history_request_returns_filtered_transcript_page():
     ]
     assert sent["has_more"] is True
     assert sent["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_history_request_preserves_db_metadata_for_cursor_paging():
+    adapter = _make_adapter()
+    source = adapter.build_source(
+        chat_id="acct_1",
+        chat_name="Chao iPhone",
+        chat_type="dm",
+        user_id="acct_1",
+        user_name="Chao iPhone",
+    )
+    session_key = build_session_key(source)
+    transcript = [
+        {
+            "role": "user",
+            "content": "one",
+            "timestamp": "2026-05-01T00:00:01.125000Z",
+            "message_id": "db:1",
+        },
+        {
+            "role": "assistant",
+            "content": "two",
+            "timestamp": "2026-05-01T00:00:02.250000Z",
+            "message_id": "db:2",
+        },
+        {
+            "role": "user",
+            "content": "three",
+            "timestamp": "2026-05-01T00:00:03.375000Z",
+            "message_id": "db:3",
+        },
+    ]
+    store = SimpleNamespace(
+        _entries={session_key: SimpleNamespace(session_id="sess_1")},
+        _ensure_loaded=lambda: None,
+        load_transcript=lambda session_id: transcript,
+    )
+    adapter.set_session_store(store)
+
+    await adapter._handle_frame({
+        "type": "history_request",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "session_key": "app-session",
+        "before_timestamp": "2026-05-01T00:00:03.375000Z",
+        "limit": 1,
+    })
+
+    sent = adapter._ws.sent[-1]
+    assert sent["messages"] == [
+        {
+            "role": "assistant",
+            "content": "two",
+            "content_type": "text",
+            "timestamp": "2026-05-01T00:00:02.250000Z",
+            "message_id": "db:2",
+        }
+    ]
+    assert sent["has_more"] is True
+
+
+@pytest.mark.asyncio
+async def test_history_request_uses_message_id_to_break_timestamp_ties():
+    adapter = _make_adapter()
+    source = adapter.build_source(
+        chat_id="acct_1",
+        chat_name="Chao iPhone",
+        chat_type="dm",
+        user_id="acct_1",
+        user_name="Chao iPhone",
+    )
+    session_key = build_session_key(source)
+    transcript = [
+        {
+            "role": "user",
+            "content": "one",
+            "timestamp": "2026-05-01T00:00:01Z",
+            "message_id": "db:1",
+        },
+        {
+            "role": "assistant",
+            "content": "two",
+            "timestamp": "2026-05-01T00:00:02Z",
+            "message_id": "db:2",
+        },
+        {
+            "role": "user",
+            "content": "three",
+            "timestamp": "2026-05-01T00:00:03Z",
+            "message_id": "db:3",
+        },
+        {
+            "role": "assistant",
+            "content": "four",
+            "timestamp": "2026-05-01T00:00:03Z",
+            "message_id": "db:4",
+        },
+    ]
+    store = SimpleNamespace(
+        _entries={session_key: SimpleNamespace(session_id="sess_1")},
+        _ensure_loaded=lambda: None,
+        load_transcript=lambda session_id: transcript,
+    )
+    adapter.set_session_store(store)
+
+    await adapter._handle_frame({
+        "type": "history_request",
+        "account_id": "acct_1",
+        "backend_id": "bk_test",
+        "session_key": "app-session",
+        "before_timestamp": "2026-05-01T00:00:03Z",
+        "before_message_id": "db:4",
+        "limit": 2,
+    })
+
+    sent = adapter._ws.sent[-1]
+    assert sent["messages"] == [
+        {
+            "role": "assistant",
+            "content": "two",
+            "content_type": "text",
+            "timestamp": "2026-05-01T00:00:02Z",
+            "message_id": "db:2",
+        },
+        {
+            "role": "user",
+            "content": "three",
+            "content_type": "text",
+            "timestamp": "2026-05-01T00:00:03Z",
+            "message_id": "db:3",
+        },
+    ]
+    assert sent["has_more"] is True
 
 
 @pytest.mark.asyncio

@@ -103,6 +103,23 @@ class TestShouldResetReason:
         source = _make_source()
         assert store._should_reset(entry, source) is None
 
+    def test_platform_override_none_suppresses_daily_reset(self, tmp_path):
+        config = GatewayConfig(
+            default_reset_policy=SessionResetPolicy(mode="both", idle_minutes=1, at_hour=4),
+            reset_by_platform={Platform.BOSONRELAY: SessionResetPolicy(mode="none")},
+        )
+        store = SessionStore(sessions_dir=tmp_path, config=config)
+        entry = SessionEntry(
+            session_key="test",
+            session_id="s1",
+            created_at=datetime.now() - timedelta(days=30),
+            updated_at=datetime.now() - timedelta(days=30),
+            platform=Platform.BOSONRELAY,
+        )
+        source = _make_source(platform=Platform.BOSONRELAY)
+
+        assert store._should_reset(entry, source) is None
+
 
 # ---------------------------------------------------------------------------
 # SessionEntry captures reason

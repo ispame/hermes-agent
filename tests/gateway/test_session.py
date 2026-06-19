@@ -2,8 +2,9 @@
 import json
 import pytest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
-from gateway.config import Platform, HomeChannel, GatewayConfig, PlatformConfig
+from gateway.config import Platform, HomeChannel, GatewayConfig, PlatformConfig, SessionResetPolicy
 from gateway.platforms.base import MessageEvent
 from gateway.session import (
     SessionSource,
@@ -570,6 +571,65 @@ class TestLoadTranscriptDBOnly:
         assert len(result) == 2
         assert result[0]["content"] == "db-q"
         assert result[1]["content"] == "db-a"
+
+    def test_auto_reset_links_new_db_session_to_previous_session(self, tmp_path, monkeypatch):
+        import hermes_state
+        from datetime import datetime, timedelta
+
+        monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", tmp_path / "state.db")
+        config = GatewayConfig(
+            default_reset_policy=SessionResetPolicy(mode="idle", idle_minutes=1)
+        )
+        store = SessionStore(sessions_dir=tmp_path, config=config)
+        source = SessionSource(
+            platform=Platform.BOSONRELAY,
+            chat_id="acct_1",
+            chat_type="dm",
+            user_id="acct_1",
+        )
+
+        first = store.get_or_create_session(source)
+        first.updated_at = datetime.now() - timedelta(minutes=5)
+        store._save()
+
+        second = store.get_or_create_session(source)
+
+        assert second.session_id != first.session_id
+        assert store._db.get_session(second.session_id)["parent_session_id"] == first.session_id
+
+    def test_load_merged_transcript_reads_parent_chain_with_metadata(self, tmp_path, monkeypatch):
+        import hermes_state
+
+        monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", tmp_path / "state.db")
+        config = GatewayConfig()
+        store = SessionStore(sessions_dir=tmp_path, config=config)
+        store._db.create_session(session_id="parent", source="bosonrelay", user_id="acct_1")
+        parent_row = store._db.append_message(
+            session_id="parent",
+            role="user",
+            content="older",
+        )
+        store._db.create_session(
+            session_id="child",
+            source="bosonrelay",
+            user_id="acct_1",
+            parent_session_id="parent",
+        )
+        child_row = store._db.append_message(
+            session_id="child",
+            role="assistant",
+            content="newer",
+        )
+
+        current_only = store.load_transcript("child")
+        merged = store.load_merged_transcript(SimpleNamespace(session_id="child"))
+
+        assert [msg["content"] for msg in current_only] == ["newer"]
+        assert [msg["content"] for msg in merged] == ["older", "newer"]
+        assert merged[0]["message_id"] == f"db:{parent_row}"
+        assert merged[1]["message_id"] == f"db:{child_row}"
+        assert merged[0]["timestamp"].endswith("Z")
+        assert merged[1]["timestamp"].endswith("Z")
 
 
 class TestSessionStoreSwitchSession:

@@ -866,6 +866,50 @@ class TestDeliverResultErrorReturns:
         assert result is not None
         assert "no delivery target" in result
 
+    def test_non_retryable_live_adapter_error_does_not_fall_back_to_standalone(self):
+        from concurrent.futures import Future
+        from gateway.config import Platform
+        from gateway.platforms.base import SendResult
+
+        adapter = AsyncMock()
+        pconfig = MagicMock()
+        pconfig.enabled = True
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.BOSONRELAY: pconfig}
+        loop = MagicMock()
+        loop.is_running.return_value = True
+
+        def fake_safe_schedule(coro, _loop):
+            coro.close()
+            future = Future()
+            future.set_result(SendResult(
+                success=False,
+                error="NOT_PAIRED: App not paired with this backend",
+                retryable=False,
+            ))
+            return future
+
+        job = {
+            "id": "not-paired",
+            "deliver": "origin",
+            "origin": {"platform": "bosonrelay", "chat_id": "device_5B11F72B"},
+        }
+
+        with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
+             patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
+             patch("agent.async_utils.safe_schedule_threadsafe", side_effect=fake_safe_schedule), \
+             patch("tools.send_message_tool._send_to_platform") as standalone_send:
+            result = _deliver_result(
+                job,
+                "Output.",
+                adapters={Platform.BOSONRELAY: adapter},
+                loop=loop,
+            )
+
+        assert result is not None
+        assert "NOT_PAIRED" in result
+        standalone_send.assert_not_called()
+
 
 class TestRunJobSessionPersistence:
     def test_run_job_passes_session_db_and_cron_platform(self, tmp_path):

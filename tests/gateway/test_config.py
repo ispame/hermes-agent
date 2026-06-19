@@ -294,6 +294,29 @@ class TestLoadGatewayConfig:
 
         assert config.thread_sessions_per_user is True
 
+    def test_bridges_reset_by_platform_from_config_yaml(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        config_path = hermes_home / "config.yaml"
+        config_path.write_text(
+            "reset_by_platform:\n"
+            "  bosonrelay:\n"
+            "    mode: none\n"
+            "  telegram:\n"
+            "    mode: idle\n"
+            "    idle_minutes: 60\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        config = load_gateway_config()
+
+        assert config.get_reset_policy(Platform.BOSONRELAY).mode == "none"
+        telegram_policy = config.get_reset_policy(Platform.TELEGRAM)
+        assert telegram_policy.mode == "idle"
+        assert telegram_policy.idle_minutes == 60
+
     def test_thread_sessions_per_user_defaults_to_false(self, tmp_path, monkeypatch):
         hermes_home = tmp_path / ".hermes"
         hermes_home.mkdir()

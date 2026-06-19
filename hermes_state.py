@@ -21,6 +21,7 @@ import re
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from agent.memory_manager import sanitize_context
@@ -34,6 +35,17 @@ T = TypeVar("T")
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
 
 SCHEMA_VERSION = 13
+
+
+def _format_db_timestamp_utc(timestamp: Any) -> Optional[str]:
+    try:
+        return (
+            datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
 
 # ---------------------------------------------------------------------------
 # WAL-compatibility fallback
@@ -1914,7 +1926,11 @@ class SessionDB:
         return session_id
 
     def get_messages_as_conversation(
-        self, session_id: str, include_ancestors: bool = False
+        self,
+        session_id: str,
+        include_ancestors: bool = False,
+        *,
+        include_metadata: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Load messages in the OpenAI conversation format (role + content dicts).
@@ -1927,9 +1943,9 @@ class SessionDB:
         with self._lock:
             placeholders = ",".join("?" for _ in session_ids)
             rows = self._conn.execute(
-                "SELECT role, content, tool_call_id, tool_calls, tool_name, "
+                "SELECT id, role, content, tool_call_id, tool_calls, tool_name, "
                 "finish_reason, reasoning, reasoning_content, reasoning_details, "
-                "codex_reasoning_items, codex_message_items, platform_message_id, observed "
+                "codex_reasoning_items, codex_message_items, platform_message_id, observed, timestamp "
                 f"FROM messages WHERE session_id IN ({placeholders}) ORDER BY id",
                 tuple(session_ids),
             ).fetchall()
@@ -1957,6 +1973,12 @@ class SessionDB:
             # for backward compatibility with the JSONL transcript shape.
             if row["platform_message_id"]:
                 msg["message_id"] = row["platform_message_id"]
+            elif include_metadata:
+                msg["message_id"] = f"db:{row['id']}"
+            if include_metadata:
+                timestamp = _format_db_timestamp_utc(row["timestamp"])
+                if timestamp:
+                    msg["timestamp"] = timestamp
             if row["observed"]:
                 msg["observed"] = True
             # Restore reasoning fields on assistant messages so providers
@@ -3276,4 +3298,3 @@ class SessionDB:
                 (error[:500], session_id),
             )
         self._execute_write(_do)
-

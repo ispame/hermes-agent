@@ -669,6 +669,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
         # rooms (e.g. Matrix) where the standalone HTTP path cannot encrypt.
         runtime_adapter = (adapters or {}).get(platform)
         delivered = False
+        skip_standalone = False
         if runtime_adapter is not None and loop is not None and getattr(loop, "is_running", lambda: False)():
             send_metadata = {"thread_id": thread_id} if thread_id else None
             try:
@@ -691,11 +692,21 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                             raise
                         if send_result and not getattr(send_result, "success", True):
                             err = getattr(send_result, "error", "unknown")
-                            logger.warning(
-                                "Job '%s': live adapter send to %s:%s failed (%s), falling back to standalone",
-                                job["id"], platform_name, chat_id, err,
-                            )
-                            adapter_ok = False  # fall through to standalone path
+                            if not getattr(send_result, "retryable", True):
+                                msg = f"delivery to {platform_name}:{chat_id} failed: {err}"
+                                logger.warning(
+                                    "Job '%s': live adapter send to %s:%s failed with non-retryable error (%s)",
+                                    job["id"], platform_name, chat_id, err,
+                                )
+                                delivery_errors.append(msg)
+                                adapter_ok = False
+                                skip_standalone = True
+                            else:
+                                logger.warning(
+                                    "Job '%s': live adapter send to %s:%s failed (%s), falling back to standalone",
+                                    job["id"], platform_name, chat_id, err,
+                                )
+                                adapter_ok = False  # fall through to standalone path
                         elif (
                             send_result
                             and thread_id
@@ -731,7 +742,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                     job["id"], platform_name, chat_id, e,
                 )
 
-        if not delivered:
+        if not delivered and not skip_standalone:
             # Standalone path: run the async send in a fresh event loop (safe from any thread)
             coro = _send_to_platform(platform, pconfig, chat_id, cleaned_delivery_content, thread_id=thread_id, media_files=media_files)
             try:

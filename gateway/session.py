@@ -937,6 +937,7 @@ class SessionStore:
                 "session_id": session_id,
                 "source": source.platform.value,
                 "user_id": source.user_id,
+                "parent_session_id": db_end_session_id,
             }
 
         # SQLite operations outside the lock
@@ -1304,9 +1305,28 @@ class SessionStore:
         if not self._db:
             return []
         try:
-            return self._db.get_messages_as_conversation(session_id)
+            return self._db.get_messages_as_conversation(session_id, include_metadata=True)
         except Exception as e:
             logger.debug("Could not load messages from DB: %s", e)
+            return []
+
+    def load_merged_transcript(self, entry: SessionEntry) -> List[Dict[str, Any]]:
+        """Load a session transcript together with its parent-session chain.
+
+        This is used by history surfaces that need durable user-visible
+        continuity across automatic resets. Regular model replay still uses
+        load_transcript() so it does not blindly replay every historical row.
+        """
+        if not self._db or not entry or not entry.session_id:
+            return []
+        try:
+            return self._db.get_messages_as_conversation(
+                entry.session_id,
+                include_ancestors=True,
+                include_metadata=True,
+            )
+        except Exception as e:
+            logger.debug("Could not load merged messages from DB: %s", e)
             return []
 
 

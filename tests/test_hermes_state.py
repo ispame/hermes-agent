@@ -338,6 +338,40 @@ class TestMessageStorage:
         assert conv[0] == {"role": "user", "content": "Hello"}
         assert conv[1] == {"role": "assistant", "content": "Hi!"}
 
+    def test_get_messages_as_conversation_metadata_is_opt_in(self, db, monkeypatch):
+        db.create_session(session_id="s1", source="bosonrelay")
+        monkeypatch.setattr("hermes_state.time.time", lambda: 1714521601.25)
+        user_row_id = db.append_message("s1", role="user", content="Hello")
+        monkeypatch.setattr("hermes_state.time.time", lambda: 1714521602.5)
+        db.append_message(
+            "s1",
+            role="assistant",
+            content="Hi!",
+            platform_message_id="platform-msg-2",
+        )
+
+        plain = db.get_messages_as_conversation("s1")
+        assert plain[0] == {"role": "user", "content": "Hello"}
+        assert plain[1] == {
+            "role": "assistant",
+            "content": "Hi!",
+            "message_id": "platform-msg-2",
+        }
+
+        with_metadata = db.get_messages_as_conversation("s1", include_metadata=True)
+        assert with_metadata[0] == {
+            "role": "user",
+            "content": "Hello",
+            "timestamp": "2024-05-01T00:00:01.250000Z",
+            "message_id": f"db:{user_row_id}",
+        }
+        assert with_metadata[1] == {
+            "role": "assistant",
+            "content": "Hi!",
+            "timestamp": "2024-05-01T00:00:02.500000Z",
+            "message_id": "platform-msg-2",
+        }
+
     def test_platform_message_id_round_trips(self, db):
         """Platform-side message ids (yuanbao msg_id, telegram update_id, …)
         survive append → get_messages_as_conversation under the
@@ -3020,4 +3054,3 @@ class TestFTS5ToolCallMigration:
             assert version == SCHEMA_VERSION
         finally:
             session_db.close()
-
