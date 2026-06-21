@@ -108,6 +108,37 @@ NON_RETRYABLE_SEND_ERROR_CODES = frozenset({
 })
 
 
+def _preview_text(value: str, limit: int = 120) -> str:
+    first_line = next((line.strip() for line in value.splitlines() if line.strip()), "")
+    if not first_line:
+        first_line = "打开 Boson Relay 查看详情"
+    if len(first_line) <= limit:
+        return first_line
+    return first_line[: max(0, limit - 3)] + "..."
+
+
+def _notification_from_metadata(metadata: Optional[dict[str, Any]], content: str) -> Optional[dict[str, str]]:
+    if not metadata:
+        return None
+    raw = metadata.get("notification")
+    if not isinstance(raw, dict):
+        return None
+    title = str(raw.get("title") or "Boson Relay 新消息").strip()
+    body = str(raw.get("body") or _preview_text(content)).strip()
+    source = str(raw.get("source") or "message").strip()
+    if not title or not body:
+        return None
+    notification = {
+        "title": title,
+        "body": _preview_text(body),
+        "source": source or "message",
+    }
+    deep_link = str(raw.get("deep_link") or "").strip()
+    if deep_link:
+        notification["deep_link"] = deep_link
+    return notification
+
+
 def check_bosonrelay_requirements() -> bool:
     """Return True when the adapter's runtime dependencies are available."""
     return BOSONRELAY_AVAILABLE
@@ -1114,6 +1145,10 @@ class BosonRelayAdapter(BasePlatformAdapter):
                 "timestamp": _utc_timestamp(),
                 "client_message_id": message_id,
             }
+            notification = _notification_from_metadata(metadata, content)
+            if notification:
+                notification.setdefault("deep_link", f"openclaw://chat?{urlencode({'backend_id': self._backend_id})}")
+                frame["notification"] = notification
 
             loop = asyncio.get_running_loop()
             pending: asyncio.Future[SendResult] = loop.create_future()
@@ -1337,6 +1372,16 @@ class BosonRelayAdapter(BasePlatformAdapter):
         pending = self._pending_sends.get(message_id)
         if pending is None or pending.done():
             return False
+        status = str(frame.get("delivery_status") or "acked").strip().lower()
+        if status == "failed":
+            pending.set_result(SendResult(
+                success=False,
+                message_id=message_id,
+                error=self._send_error_text(frame, "BosonRelay message delivery failed"),
+                raw_response=frame,
+                retryable=True,
+            ))
+            return True
         pending.set_result(SendResult(
             success=True,
             message_id=message_id,
@@ -1437,8 +1482,9 @@ class BosonRelayAdapter(BasePlatformAdapter):
         elif frame_type in ("message_ack", "ack"):
             self._resolve_pending_send_success(frame)
             logger.debug(
-                "[BosonRelay] Received message ack for message_id=%s",
+                "[BosonRelay] Received message ack for message_id=%s status=%s",
                 frame.get("message_id") or frame.get("seq"),
+                frame.get("delivery_status") or "acked",
             )
         elif frame_type in ("message_delivery_failed", "delivery_failed"):
             self._resolve_pending_send_failure(

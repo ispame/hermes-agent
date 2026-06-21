@@ -788,6 +788,67 @@ class TestDeliverResultWrapping:
         assert "MEDIA:" not in text_sent
         assert "Report" in text_sent
 
+    def test_live_adapter_adds_scheduled_task_notification_metadata(self):
+        """Cron delivery should mark live adapter sends as scheduled-task notifications."""
+        from concurrent.futures import Future
+        from gateway.config import Platform
+        from gateway.platforms.base import SendResult
+
+        adapter = AsyncMock()
+
+        pconfig = MagicMock()
+        pconfig.enabled = True
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.BOSONRELAY: pconfig}
+
+        loop = MagicMock()
+        loop.is_running.return_value = True
+
+        def fake_safe_schedule(coro, _loop):
+            future = Future()
+            future.set_result(SendResult(
+                success=True,
+                message_id="msg-1",
+                raw_response={"delivery_status": "queued"},
+            ))
+            coro.close()
+            return future
+
+        job = {
+            "id": "weather-job",
+            "name": "杭州早安天气",
+            "deliver": "origin",
+            "origin": {
+                "platform": "bosonrelay",
+                "chat_id": "device_5B11F72B",
+                "thread_id": "thread-7072",
+            },
+        }
+
+        with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
+             patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
+             patch("agent.async_utils.safe_schedule_threadsafe", side_effect=fake_safe_schedule):
+            result = _deliver_result(
+                job,
+                "今天杭州有阵雨\n后续详情在正文里。",
+                adapters={Platform.BOSONRELAY: adapter},
+                loop=loop,
+            )
+
+        assert result is None
+        adapter.send.assert_called_once()
+        assert adapter.send.call_args[0][0] == "device_5B11F72B"
+        assert adapter.send.call_args[0][1] == "今天杭州有阵雨\n后续详情在正文里。"
+        metadata = adapter.send.call_args.kwargs["metadata"]
+        assert metadata["thread_id"] == "thread-7072"
+        assert metadata["cron_job_id"] == "weather-job"
+        assert metadata["cron_job_name"] == "杭州早安天气"
+        assert metadata["notification"] == {
+            "title": "定时任务：杭州早安天气",
+            "body": "今天杭州有阵雨",
+            "source": "scheduled_task",
+        }
+
     def test_no_mirror_to_session_call(self):
         """Cron deliveries should NOT mirror into the gateway session."""
         from gateway.config import Platform

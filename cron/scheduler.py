@@ -29,7 +29,7 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 # Add parent directory to path for imports BEFORE repo-level imports.
 # Without this, standalone invocations (e.g. after `hermes update` reloads
@@ -671,11 +671,12 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
         delivered = False
         skip_standalone = False
         if runtime_adapter is not None and loop is not None and getattr(loop, "is_running", lambda: False)():
-            send_metadata = {"thread_id": thread_id} if thread_id else None
+            send_metadata = _cron_delivery_metadata(job, thread_id, content, platform_name)
             try:
                 # Send cleaned text (MEDIA tags stripped) — not the raw content
                 text_to_send = cleaned_delivery_content.strip()
                 adapter_ok = True
+                delivery_status = "submitted"
                 if text_to_send:
                     from agent.async_utils import safe_schedule_threadsafe
                     future = safe_schedule_threadsafe(
@@ -690,6 +691,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                         except TimeoutError:
                             future.cancel()
                             raise
+                        delivery_status = _send_result_delivery_status(send_result)
                         if send_result and not getattr(send_result, "success", True):
                             err = getattr(send_result, "error", "unknown")
                             if not getattr(send_result, "retryable", True):
@@ -734,7 +736,13 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                     )
 
                 if adapter_ok:
-                    logger.info("Job '%s': delivered to %s:%s via live adapter", job["id"], platform_name, chat_id)
+                    logger.info(
+                        "Job '%s': %s to %s:%s via live adapter",
+                        job["id"],
+                        delivery_status,
+                        platform_name,
+                        chat_id,
+                    )
                     delivered = True
             except Exception as e:
                 logger.warning(
@@ -768,11 +776,47 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 delivery_errors.append(msg)
                 continue
 
-            logger.info("Job '%s': delivered to %s:%s", job["id"], platform_name, chat_id)
+            logger.info("Job '%s': submitted to %s:%s", job["id"], platform_name, chat_id)
 
     if delivery_errors:
         return "; ".join(delivery_errors)
     return None
+
+
+def _notification_preview(content: str, limit: int = 120) -> str:
+    first_line = next((line.strip() for line in content.splitlines() if line.strip()), "")
+    if not first_line:
+        first_line = "打开 Boson Relay 查看详情"
+    if len(first_line) <= limit:
+        return first_line
+    return first_line[: max(0, limit - 3)] + "..."
+
+
+def _cron_delivery_metadata(job: dict, thread_id: Any, content: str, platform_name: str) -> dict:
+    metadata = {}
+    if thread_id:
+        metadata["thread_id"] = thread_id
+    if platform_name.lower() == "bosonrelay":
+        task_name = str(job.get("name") or job.get("id") or "未命名任务").strip()
+        metadata.update({
+            "cron_job_id": str(job.get("id") or ""),
+            "cron_job_name": task_name,
+            "notification": {
+                "title": f"定时任务：{task_name}",
+                "body": _notification_preview(content),
+                "source": "scheduled_task",
+            },
+        })
+    return metadata
+
+
+def _send_result_delivery_status(result: Any, default: str = "submitted") -> str:
+    raw = getattr(result, "raw_response", None)
+    if isinstance(raw, dict):
+        status = str(raw.get("delivery_status") or "").strip().lower()
+        if status:
+            return status
+    return default
 
 
 _DEFAULT_SCRIPT_TIMEOUT = 120  # seconds
