@@ -723,12 +723,15 @@ def _normalize_recording_task_output(
         return None
     warnings: list[str] = []
     valid_evidence: list[dict[str, Any]] = []
+    degrading_evidence_problem = False
     for item in evidence:
         if not isinstance(item, dict):
             warnings.append("Discarded non-object evidence")
+            degrading_evidence_problem = True
             continue
         if not isinstance(item.get("type"), str) or not isinstance(item.get("description"), str):
             warnings.append("Discarded evidence without type and description")
+            degrading_evidence_problem = True
             continue
         evidence_type = item["type"]
         if evidence_type == "file":
@@ -736,24 +739,28 @@ def _normalize_recording_task_output(
                 valid_evidence.append(item)
             else:
                 warnings.append("Discarded invalid file evidence")
+                degrading_evidence_problem = True
             continue
         if evidence_type == "command":
             if isinstance(item.get("exit_code"), int) and item["exit_code"] == 0:
                 valid_evidence.append(item)
             else:
                 warnings.append("Discarded invalid command evidence")
+                degrading_evidence_problem = True
             continue
         if evidence_type == "test":
             if item.get("passed") is True:
                 valid_evidence.append(item)
             else:
                 warnings.append("Discarded invalid test evidence")
+                degrading_evidence_problem = True
             continue
         if evidence_type in ("external_receipt", "external_source"):
             data = item.get("data") if isinstance(item.get("data"), dict) else {}
             url = item.get("url") if isinstance(item.get("url"), str) else data.get("url")
             if not isinstance(url, str):
                 warnings.append(f"Discarded {evidence_type} evidence without URL")
+                degrading_evidence_problem = True
                 continue
             model_claimed_receipt = (
                 isinstance(item.get("tool_receipt_id"), str)
@@ -785,6 +792,7 @@ def _normalize_recording_task_output(
             valid_evidence.append(item)
             continue
         warnings.append(f"Discarded unsupported evidence type {evidence_type}")
+        degrading_evidence_problem = True
     artifacts = value.get("artifacts")
     valid_artifacts: list[dict[str, Any]] = []
     runtime_evidence_added = False
@@ -792,6 +800,7 @@ def _normalize_recording_task_output(
         for item in artifacts:
             if not isinstance(item, dict):
                 warnings.append("Discarded non-object artifact")
+                degrading_evidence_problem = True
                 continue
             normalized_artifact, artifact_evidence, artifact_warning = _materialize_recording_artifact(
                 item,
@@ -800,6 +809,7 @@ def _normalize_recording_task_output(
             )
             if artifact_warning:
                 warnings.append(artifact_warning)
+                degrading_evidence_problem = True
             if normalized_artifact:
                 valid_artifacts.append(normalized_artifact)
             if artifact_evidence:
@@ -817,7 +827,7 @@ def _normalize_recording_task_output(
         "summary": summary,
         "evidence": valid_evidence,
         "artifacts": valid_artifacts,
-        "status": "degraded" if warnings or runtime_evidence_added else "succeeded",
+        "status": "degraded" if degrading_evidence_problem or runtime_evidence_added else "succeeded",
         "warnings": warnings,
     }
 

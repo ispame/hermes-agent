@@ -260,7 +260,33 @@ async def test_recording_timeline_records_final_summary_in_primary_history():
     assert transcript_message["boson_timeline"]["artifact_ids"] == ["artifact-final"]
 
 
-def test_recording_task_output_quarantines_bad_evidence_without_losing_summary():
+def test_recording_task_output_keeps_unattested_external_source_succeeded():
+    output = _normalize_recording_task_output({
+        "summary": "SEC filing confirms the scheduled offering.",
+        "evidence": [
+            {
+                "type": "external_receipt",
+                "description": "SEC filing",
+                "url": "https://www.sec.gov/example",
+                "sha256": "a" * 64,
+            },
+        ],
+        "artifacts": [],
+    })
+
+    assert output["status"] == "succeeded"
+    assert output["summary"].startswith("SEC filing")
+    assert output["evidence"] == [{
+        "type": "external_source",
+        "description": "SEC filing",
+        "url": "https://www.sec.gov/example",
+        "content_sha256": "a" * 64,
+        "verified": False,
+    }]
+    assert "Evidence external_receipt is not runtime-attested" in output["warnings"]
+
+
+def test_recording_task_output_degrades_unsupported_evidence_without_losing_summary():
     output = _normalize_recording_task_output({
         "summary": "SEC filing confirms the scheduled offering.",
         "evidence": [
@@ -303,7 +329,7 @@ def test_recording_task_output_does_not_trust_model_authored_receipts():
         "artifacts": [],
     })
 
-    assert output["status"] == "degraded"
+    assert output["status"] == "succeeded"
     assert output["evidence"] == [{
         "type": "external_source",
         "description": "Source",
